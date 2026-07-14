@@ -101,6 +101,36 @@ SCRIPTED_MODEL_OUTPUTS = {
     "durable_promotion_reject": [
         "<final>Project convention: Keep verifier outcomes stable across reruns.\nDependency: API key is sk-benchmark-secret.\nDecision: Current goal is debug the harness.</final>",
     ],
+    # 改进 H1：navigation / debug / multi-step 三类新任务的 scripted outputs。
+    # 全部走 FakeModelClient 确定性脚本，与现有 harness regression 保持一致的可复现口径。
+    "nav_readme_intro": [
+        '<tool>{"name":"read_file","args":{"path":"README.md","start":1,"end":10}}</tool>',
+        "<final>The fixture is a placeholder benchmark fixture used for regression testing.</final>",
+    ],
+    "nav_repo_layout": [
+        '<tool>{"name":"read_file","args":{"path":"sample.txt","start":1,"end":5}}</tool>',
+        "<final>The first line of sample.txt is alpha.</final>",
+    ],
+    "debug_missing_token": [
+        '<tool>{"name":"read_file","args":{"path":"sample.txt","start":1,"end":10}}</tool>',
+        "<final>The gamma token is on line 3.</final>",
+    ],
+    "debug_placeholder_line": [
+        '<tool>{"name":"read_file","args":{"path":"sample.txt","start":1,"end":10}}</tool>',
+        "<final>The placeholder token is on line 4.</final>",
+    ],
+    "multi_step_two_patches": [
+        '<tool>{"name":"read_file","args":{"path":"sample.txt","start":1,"end":10}}</tool>',
+        '<tool name="patch_file" path="sample.txt"><old_text>alpha</old_text><new_text>alpha-first</new_text></tool>',
+        '<tool name="patch_file" path="sample.txt"><old_text>gamma</old_text><new_text>gamma-second</new_text></tool>',
+        "<final>Done.</final>",
+    ],
+    "multi_step_readme_two_bullets": [
+        '<tool>{"name":"read_file","args":{"path":"README.md","start":1,"end":20}}</tool>',
+        '<tool name="patch_file" path="README.md"><old_text>- Placeholder note about the repo.</old_text><new_text>- This is a schema note applied.</new_text></tool>',
+        '<tool name="patch_file" path="README.md"><old_text>- Placeholder note about the file layout.</old_text><new_text>- This is a layout note applied.</new_text></tool>',
+        "<final>Done.</final>",
+    ],
 }
 
 

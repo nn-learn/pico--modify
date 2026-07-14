@@ -22,6 +22,14 @@ STOP_REASON_APPROVAL_DENIED = "approval_denied"
 STOP_REASON_DELEGATE_FAILED = "delegate_failed"
 STOP_REASON_PERSISTENCE_ERROR = "persistence_error"
 STOP_REASON_RESUME_LOAD_ERROR = "resume_load_error"
+# 改进 B1：把 retry_limit_reached 和 model_error 里"到底哪一类问题"进一步拆开，
+# 便于 report 和评测在失败案例上区分诊断方向。所有新常量都是 STOP_REASON_* 兼容值，
+# 旧的 STOP_REASON_RETRY_LIMIT_REACHED / STOP_REASON_MODEL_ERROR 仍然是合法值，
+# 只作为“未细化时”的兜底存在。
+STOP_REASON_MODEL_EMPTY_RESPONSE = "model_empty_response"
+STOP_REASON_MODEL_PARSE_FAILED = "model_parse_failed"
+STOP_REASON_MODEL_HTTP_ERROR = "model_http_error"
+STOP_REASON_MODEL_TIMEOUT = "model_timeout"
 
 
 @dataclass
@@ -84,6 +92,20 @@ class TaskState:
 
     def stop_retry_limit(self, final_answer=""):
         return self.stop(STOP_REASON_RETRY_LIMIT_REACHED, final_answer=final_answer)
+
+    def stop_retry_limit_detailed(self, detail_reason, final_answer=""):
+        # 改进 B1：允许调用方给出细化后的 retry 失败原因。
+        # 只允许 STOP_REASON_MODEL_* 里 batch1 新增的几种，
+        # 其它值直接退回粗粒度 STOP_REASON_RETRY_LIMIT_REACHED，
+        # 保证向后兼容和 report 消费方稳定。
+        allowed = {
+            STOP_REASON_MODEL_EMPTY_RESPONSE,
+            STOP_REASON_MODEL_PARSE_FAILED,
+            STOP_REASON_MODEL_HTTP_ERROR,
+            STOP_REASON_MODEL_TIMEOUT,
+        }
+        reason = detail_reason if detail_reason in allowed else STOP_REASON_RETRY_LIMIT_REACHED
+        return self.stop(reason, final_answer=final_answer)
 
     def stop_model_error(self, final_answer=""):
         return self.stop(STOP_REASON_MODEL_ERROR, status=STATUS_FAILED, final_answer=final_answer)

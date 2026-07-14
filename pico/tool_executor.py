@@ -22,6 +22,7 @@ def _metadata(
     workspace_changed=False,
     workspace_fingerprint="",
     diff_summary=None,
+    structured=None,
 ):
     result = {
         "tool_status": tool_status,
@@ -35,7 +36,87 @@ def _metadata(
     }
     if workspace_fingerprint:
         result["workspace_fingerprint"] = workspace_fingerprint
+    # 改进 C3：把工具执行结果里的结构化细节额外挂一份，
+    # 方便 trace/report/metrics 直接消费，不用再解析工具的 text 输出。
+    if structured is not None:
+        result["structured"] = dict(structured)
     return result
+
+
+def _extract_structured_result(name, args, content):
+    """改进 C3：从工具的文本结果里派生一份结构化视图。
+
+    工具返回值保持原样（string），供模型继续消费；这里只是额外抽出
+    可被 trace/report 直接聚合的字段。任何解析失败都返回 {}，
+    绝不影响主链路。
+    """
+    args = args or {}
+    try:
+        if name == "read_file":
+            info = {"path": str(args.get("path", ""))}
+            if "start" in args:
+                info["start"] = int(args.get("start", 1))
+            if "end" in args:
+                info["end"] = int(args.get("end", 200))
+            # tool_read_file 每一行都被渲染成 "  n: line"，据此估算实际行数
+            body_lines = [ln for ln in content.splitlines() if re.match(r"^\s*\d+:\s", ln)]
+            info["line_count"] = len(body_lines)
+            info["content_bytes"] = len(content)
+            return info
+        if name == "list_files":
+            entries = [
+                ln for ln in content.splitlines()
+                if ln.strip() and ln.strip() != "(empty)"
+            ]
+            return {
+                "path": str(args.get("path", ".")),
+                "entry_count": len(entries),
+            }
+        if name == "search":
+            if content.strip() in {"", "(no matches)"}:
+                return {
+                    "pattern": str(args.get("pattern", "")),
+                    "match_count": 0,
+                    "files_matched": [],
+                }
+            lines = [ln for ln in content.splitlines() if ln.strip()]
+            files_matched = []
+            seen = set()
+            for ln in lines:
+                file_part = ln.split(":", 1)[0].strip()
+                if file_part and file_part not in seen:
+                    seen.add(file_part)
+                    files_matched.append(file_part)
+                    if len(files_matched) >= 10:
+                        break
+            return {
+                "pattern": str(args.get("pattern", "")),
+                "match_count": len(lines),
+                "files_matched": files_matched,
+            }
+        if name == "run_shell":
+            info = {"command": str(args.get("command", ""))[:200]}
+            exit_match = re.search(r"exit_code:\s*(-?\d+)", content)
+            if exit_match:
+                info["exit_code"] = int(exit_match.group(1))
+            info["content_bytes"] = len(content)
+            info["truncated"] = "[truncated" in content
+            return info
+        if name in {"write_file", "patch_file"}:
+            payload = str(args.get("content", args.get("new_text", "")))
+            return {
+                "path": str(args.get("path", "")),
+                "bytes_delta_estimate": len(payload),
+            }
+        if name == "delegate":
+            return {
+                "task": str(args.get("task", ""))[:200],
+                "max_steps": int(args.get("max_steps", 3)),
+                "result_bytes": len(content),
+            }
+    except Exception:
+        return {}
+    return {}
 
 
 class ToolExecutor:
@@ -137,6 +218,8 @@ class ToolExecutor:
                 workspace_changed=workspace_changed,
                 workspace_fingerprint=agent.workspace.fingerprint(),
                 diff_summary=diff_summary,
+                # 改进 C3：把工具结果的结构化视图挂进 metadata
+                structured=_extract_structured_result(name, args, content),
             )
             agent.record_process_note_for_tool(name, metadata)
             return ToolExecutionResult(content=content, metadata=metadata)

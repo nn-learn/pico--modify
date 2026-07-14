@@ -8,6 +8,23 @@ import json
 import tempfile
 from pathlib import Path
 
+# 改进 G1：给 run artifact 打一个版本标签。
+# 未来 trace/report 结构演进时，读取侧可以据此选择兼容路径。
+# 当前只做“打标”，读取路径不做校验，保持完全向后兼容。
+RUN_ARTIFACT_SCHEMA_VERSION = "pico-run-v1"
+
+
+def _stamp_schema_version(payload):
+    # 只在 dict 上补 schema_version 字段；非 dict 直接原样返回，
+    # 保证传入 list 等非常规负载时行为不变。
+    if not isinstance(payload, dict):
+        return payload
+    if "schema_version" in payload:
+        return payload
+    stamped = dict(payload)
+    stamped["schema_version"] = RUN_ARTIFACT_SCHEMA_VERSION
+    return stamped
+
 
 def _run_id(value):
     if hasattr(value, "run_id"):
@@ -43,7 +60,8 @@ class RunStore:
     def write_task_state(self, task_state):
         path = self.task_state_path(task_state)
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._write_json_atomic(path, task_state.to_dict())
+        # 改进 G1：写入前打上 schema_version 标签。
+        self._write_json_atomic(path, _stamp_schema_version(task_state.to_dict()))
         return path
 
     def append_trace(self, task_state, event):
@@ -51,15 +69,17 @@ class RunStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         # trace 采用 jsonl 追加写入，原因是 agent 运行过程是流式事件序列，
         # 逐条落盘比“最后一次性写整份 trace”更稳，也更适合调试。
+        # 改进 G1：每条 event 也带上 schema_version，便于跨版本分析。
         with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, sort_keys=True, ensure_ascii=True))
+            handle.write(json.dumps(_stamp_schema_version(event), sort_keys=True, ensure_ascii=True))
             handle.write("\n")
         return path
 
     def write_report(self, task_state, report):
         path = self.report_path(task_state)
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._write_json_atomic(path, report)
+        # 改进 G1：给 report 打上 schema_version。
+        self._write_json_atomic(path, _stamp_schema_version(report))
         return path
 
     def load_task_state(self, task_id):

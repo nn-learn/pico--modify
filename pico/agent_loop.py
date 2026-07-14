@@ -3,7 +3,11 @@
 import time
 
 from .checkpoint import CHECKPOINT_NONE_STATUS, CHECKPOINT_PARTIAL_STALE_STATUS, CHECKPOINT_WORKSPACE_MISMATCH_STATUS
-from .task_state import TaskState
+from .task_state import (
+    STOP_REASON_MODEL_EMPTY_RESPONSE,
+    STOP_REASON_MODEL_PARSE_FAILED,
+    TaskState,
+)
 from .workspace import clip, now
 
 
@@ -33,6 +37,10 @@ class AgentLoop:
         tool_steps = 0
         attempts = 0
         max_attempts = max(agent.max_steps * 3, agent.max_steps + 4)
+        # 改进 B1：跟踪 retry 分支里两类主要失败信号，用于在达到 retry 上限时
+        # 选择更细的 STOP_REASON。这里的计数只是观察，不改变停机条件本身。
+        empty_response_count = 0
+        parse_failed_count = 0
 
         # 这是 agent 的主循环，可以按“感知 -> 决策 -> 行动 -> 记录”来理解：
         # 1. 感知：重新组 prompt，把当前状态整理给模型看
@@ -176,6 +184,16 @@ class AgentLoop:
                 continue
 
             if kind == "retry":
+                # 改进 B1：区分 empty response 和 malformed 两类信号。
+                payload_lower = str(payload or "").lower()
+                if "empty response" in payload_lower or "empty <final>" in payload_lower:
+                    empty_response_count += 1
+                elif (
+                    "malformed" in payload_lower
+                    or "must be a json object" in payload_lower
+                    or "missing a tool name" in payload_lower
+                ):
+                    parse_failed_count += 1
                 agent.record({"role": "assistant", "content": payload, "created_at": now()})
                 agent.run_store.write_task_state(task_state)
                 continue
@@ -209,7 +227,19 @@ class AgentLoop:
 
         if attempts >= max_attempts and tool_steps < agent.max_steps:
             final = "Stopped after too many malformed model responses without a valid tool call or final answer."
-            task_state.stop_retry_limit(final)
+            # 改进 B1：根据 retry 分支里累计的信号，选一个更细的 STOP_REASON。
+            # 两个计数都为 0 时（例如没触发过 retry 但依然打满 attempts），
+            # 退回粗粒度 stop_retry_limit，保持与旧行为一致。
+            if empty_response_count > parse_failed_count and empty_response_count > 0:
+                task_state.stop_retry_limit_detailed(
+                    STOP_REASON_MODEL_EMPTY_RESPONSE, final_answer=final
+                )
+            elif parse_failed_count > 0:
+                task_state.stop_retry_limit_detailed(
+                    STOP_REASON_MODEL_PARSE_FAILED, final_answer=final
+                )
+            else:
+                task_state.stop_retry_limit(final)
         else:
             final = "Stopped after reaching the step limit without a final answer."
             task_state.stop_step_limit(final)

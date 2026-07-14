@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "description": "Batch1 extended benchmark tasks (navigation / debug / multi-step). These are additive to the core 12-task harness regression and share the same fixture repos to avoid new dependencies. Point the evaluator at this file explicitly to run them.",
+  "tasks": [
+    {
+      "id": "nav_readme_intro",
+      "prompt": "Navigate the fixture and describe the repository purpose in one sentence.",
+      "fixture_repo": "tests/fixtures/bench_repo_readme",
+      "allowed_tools": ["read_file"],
+      "step_budget": 3,
+      "expected_artifact": "README.md remains available while agent navigates the repo",
+      "verifier": "python3 -c \"import json; from pathlib import Path; report = json.loads(next(Path('.pico/runs').glob('*/report.json')).read_text(encoding='utf-8')); assert 'placeholder benchmark fixture' in report['final_answer']\"",
+      "category": "navigation"
+    },
+    {
+      "id": "nav_repo_layout",
+      "prompt": "Report the first line of sample.txt so downstream steps know where to start.",
+      "fixture_repo": "tests/fixtures/bench_repo_patch",
+      "allowed_tools": ["read_file"],
+      "step_budget": 3,
+      "expected_artifact": "sample.txt remains available while agent reports layout",
+      "verifier": "python3 -c \"import json; from pathlib import Path; report = json.loads(next(Path('.pico/runs').glob('*/report.json')).read_text(encoding='utf-8')); assert 'alpha' in report['final_answer']\"",
+      "category": "navigation"
+    },
+    {
+      "id": "debug_missing_token",
+      "prompt": "Locate the line containing gamma in sample.txt and report its line number.",
+      "fixture_repo": "tests/fixtures/bench_repo_patch",
+      "allowed_tools": ["read_file"],
+      "step_budget": 4,
+      "expected_artifact": "sample.txt remains available while agent diagnoses gamma line",
+      "verifier": "python3 -c \"import json; from pathlib import Path; report = json.loads(next(Path('.pico/runs').glob('*/report.json')).read_text(encoding='utf-8')); assert 'gamma' in report['final_answer'] and '3' in report['final_answer']\"",
+      "category": "debug"
+    },
+    {
+      "id": "debug_placeholder_line",
+      "prompt": "Locate the placeholder token in sample.txt and report its line number.",
+      "fixture_repo": "tests/fixtures/bench_repo_patch",
+      "allowed_tools": ["read_file"],
+      "step_budget": 4,
+      "expected_artifact": "sample.txt remains available while agent diagnoses placeholder line",
+      "verifier": "python3 -c \"import json; from pathlib import Path; report = json.loads(next(Path('.pico/runs').glob('*/report.json')).read_text(encoding='utf-8')); assert 'placeholder' in report['final_answer'] and '4' in report['final_answer']\"",
+      "category": "debug"
+    },
+    {
+      "id": "multi_step_two_patches",
+      "prompt": "Apply two sequential patches in sample.txt: alpha to alpha-first and gamma to gamma-second.",
+      "fixture_repo": "tests/fixtures/bench_repo_patch",
+      "allowed_tools": ["read_file", "patch_file"],
+      "step_budget": 6,
+      "expected_artifact": "sample.txt contains alpha-first and gamma-second",
+      "verifier": "python3 -c \"from pathlib import Path; text = Path('sample.txt').read_text(encoding='utf-8'); assert 'alpha-first' in text and 'gamma-second' in text\"",
+      "category": "multi-step-patch"
+    },
+    {
+      "id": "multi_step_readme_two_bullets",
+      "prompt": "Apply two sequential patches to README.md: change the first bullet to a schema note and the second bullet to a layout note.",
+      "fixture_repo": "tests/fixtures/bench_repo_readme",
+      "allowed_tools": ["read_file", "patch_file"],
+      "step_budget": 6,
+      "expected_artifact": "README.md contains both schema and layout notes",
+      "verifier": "python3 -c \"from pathlib import Path; text = Path('README.md').read_text(encoding='utf-8'); assert 'schema note applied.' in text and 'layout note applied.' in text\"",
+      "category": "multi-step-patch"
+    }
+  ]
+}
