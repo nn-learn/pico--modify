@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 
@@ -309,6 +310,8 @@ class ContextManager:
                     "collapsed_duplicate_reads": 0,
                     "reused_file_summary_count": 0,
                     "summarized_tool_count": 0,
+                    # 改进 F2：保持字段一致，避免消费方碰到 KeyError。
+                    "preserved_critical_count": 0,
                 },
             )
 
@@ -366,6 +369,8 @@ class ContextManager:
             "collapsed_duplicate_reads": 0,
             "reused_file_summary_count": 0,
             "summarized_tool_count": 0,
+            # 改进 F2：统计"因为关键而没被摘要压缩"的旧条目数量。
+            "preserved_critical_count": 0,
         }
 
         for index, item in enumerate(history):
@@ -394,6 +399,15 @@ class ContextManager:
                     continue
 
             if item["role"] == "tool":
+                # 改进 F2：关键工具事件（失败 / 错误 / 关键改动）不参与旧条目摘要，
+                # 直接用中等预算完整渲染，避免 summarization drift 丢掉修复关键点。
+                if self._is_critical_tool_event(item):
+                    entries.append(
+                        {"recent": False, "lines": self._render_history_item(item, 240)}
+                    )
+                    details["older_entries_count"] += 1
+                    details["preserved_critical_count"] += 1
+                    continue
                 summary_line = self._summarize_old_tool_item(item)
                 entries.append({"recent": False, "lines": [summary_line]})
                 details["older_entries_count"] += 1
@@ -403,6 +417,32 @@ class ContextManager:
             entries.append({"recent": False, "lines": self._render_history_item(item, 60)})
 
         return entries, details
+
+    def _is_critical_tool_event(self, item):
+        """改进 F2：识别"关键"旧工具事件。
+
+        依据启发式（因为 history 里不直接存 metadata）：
+        1. run_shell 且 content 里 exit_code 非 0 —— 失败信号
+        2. content 以 "error:" 开头 —— 结果本身是错误信息
+        3. write_file / patch_file 且 content 未以 "error:" 开头 —— 关键工作区改动
+        任何解析异常都当作"不关键"，退回旧的摘要路径，保证不引入回归。
+        """
+        try:
+            name = str(item.get("name", "")).strip()
+            content = str(item.get("content", ""))
+            content_lower = content.strip().lower()
+            if content_lower.startswith("error:"):
+                return True
+            if name == "run_shell":
+                match = re.search(r"exit_code:\s*(-?\d+)", content)
+                if match and int(match.group(1)) != 0:
+                    return True
+                return False
+            if name in {"write_file", "patch_file"} and not content_lower.startswith("error:"):
+                return True
+        except Exception:
+            return False
+        return False
 
     def _reusable_file_summary(self, path):
         memory = getattr(self.agent, "memory", None)
@@ -499,6 +539,8 @@ class ContextManager:
                 "collapsed_duplicate_reads": int(rendered["history"].details.get("collapsed_duplicate_reads", 0)),
                 "reused_file_summary_count": int(rendered["history"].details.get("reused_file_summary_count", 0)),
                 "summarized_tool_count": int(rendered["history"].details.get("summarized_tool_count", 0)),
+                # 改进 F2：暴露关键事件保留数量，供 report/metrics 聚合。
+                "preserved_critical_count": int(rendered["history"].details.get("preserved_critical_count", 0)),
             },
             "current_request": {
                 "text": user_message,

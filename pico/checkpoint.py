@@ -57,6 +57,55 @@ def current_checkpoint(agent):
     return state.get("items", {}).get(checkpoint_id)
 
 
+def _detect_plan_state_contradictions(agent):
+    """改进 G3：检测 plan_state.confirmed_findings 里的主语矛盾。
+
+    利用 DurableMemoryStore._subject_key 已有的主语提取正则，
+    把 confirmed_findings 中主语相同但文本不同的条目挑出来。
+    异常一律返回 []，绝不影响 resume_state 主流程。
+    """
+    try:
+        state = agent.memory.to_dict()
+        findings = ((state.get("working") or {}).get("plan_state") or {}).get(
+            "confirmed_findings"
+        ) or []
+        buckets = {}
+        for text in findings:
+            subject = memorylib.DurableMemoryStore._subject_key(text)
+            if not subject:
+                continue
+            buckets.setdefault(subject, []).append(text)
+        contradictions = []
+        for subject, texts in buckets.items():
+            unique_texts = []
+            for t in texts:
+                if t not in unique_texts:
+                    unique_texts.append(t)
+            if len(unique_texts) > 1:
+                contradictions.append(
+                    {"subject": subject, "conflicting": unique_texts[:3]}
+                )
+        return contradictions
+    except Exception:
+        return []
+
+
+def _detect_memory_schema_drift(agent):
+    """改进 G3：检测 session["memory"] 是否是 batch2 之前的旧格式。
+
+    旧 session 的 working 里没有 plan_state 键。这里只诊断，
+    不做迁移——因为 normalize_memory_state 已经会在加载时补默认值。
+    """
+    try:
+        memory_dict = agent.session.get("memory") or {}
+        working = memory_dict.get("working") or {}
+        if isinstance(working, dict) and "plan_state" not in working:
+            return "pre-plan-state"
+    except Exception:
+        return ""
+    return ""
+
+
 def evaluate_resume_state(agent):
     previous_resume_state = dict(agent.session.get("resume_state", {}) or {})
     invalidated = agent.invalidate_stale_memory()
@@ -101,6 +150,11 @@ def evaluate_resume_state(agent):
             if status == CHECKPOINT_PARTIAL_STALE_STATUS
             else 0,
         ),
+        # 改进 G3：两个纯观测字段，不参与 status 判定。
+        # contradictions 让 prompt 侧可以提醒模型下一轮 verify；
+        # schema_drift 让恢复方向已知，但不会自动做破坏性迁移。
+        "plan_state_contradictions": _detect_plan_state_contradictions(agent),
+        "memory_schema_drift": _detect_memory_schema_drift(agent),
     }
     agent.session["resume_state"] = resume_state
     agent.session["runtime_identity"] = current_runtime_identity(agent)

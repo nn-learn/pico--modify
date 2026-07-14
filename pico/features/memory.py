@@ -46,6 +46,16 @@ def default_memory_state():
         "working": {
             "task_summary": "",
             "recent_files": [],
+            # 改进 E1：显式的任务计划状态。PDF 05 章节明确要求补齐这五个字段，
+            # 让 agent 恢复时不仅知道"刚读了什么"，还知道"推进到哪一步了"。
+            # 这层信息主要通过 promote_durable 管线里新增的正则被填入。
+            "plan_state": {
+                "current_plan": "",
+                "next_action": "",
+                "blocked_on": "",
+                "open_questions": [],
+                "confirmed_findings": [],
+            },
         },
         "episodic_notes": [],
         "file_summaries": {},
@@ -54,6 +64,15 @@ def default_memory_state():
         "notes": [],
         "next_note_index": 0,
     }
+
+
+# 改进 E1：plan_state 相关的规范化约束。
+# 值都保持"轻量"哲学：任何字段都不会撑爆 prompt，
+# 列表最多 8 条，单条不超过 300 字符。
+PLAN_STATE_STRING_FIELDS = ("current_plan", "next_action", "blocked_on")
+PLAN_STATE_LIST_FIELDS = ("open_questions", "confirmed_findings")
+PLAN_STATE_LIST_LIMIT = 8
+PLAN_STATE_ENTRY_LIMIT = 300
 
 
 class DurableMemoryStore:
@@ -352,6 +371,25 @@ def normalize_memory_state(state, workspace_root=None):
             if str(path).strip()
         ]
     )[-WORKING_FILE_LIMIT:]
+
+    # 改进 E1：plan_state 五字段规范化。字符串字段 clip 到硬上限，
+    # 列表字段去重后按最近顺序保留最后 N 条。旧 session 里不存在
+    # plan_state 时，会得到全部默认空值，向后兼容。
+    raw_plan_state = working.get("plan_state")
+    if not isinstance(raw_plan_state, dict):
+        raw_plan_state = {}
+    plan_state = {}
+    for field in PLAN_STATE_STRING_FIELDS:
+        plan_state[field] = clip(str(raw_plan_state.get(field, "")).strip(), PLAN_STATE_ENTRY_LIMIT)
+    for field in PLAN_STATE_LIST_FIELDS:
+        items = _ensure_list(raw_plan_state.get(field, []))
+        cleaned = []
+        for item in items:
+            text = clip(str(item).strip(), PLAN_STATE_ENTRY_LIMIT)
+            if text:
+                cleaned.append(text)
+        plan_state[field] = _dedupe_preserve_order(cleaned)[-PLAN_STATE_LIST_LIMIT:]
+    working["plan_state"] = plan_state
     state["working"] = working
 
     if not str(working["task_summary"]).strip() and state.get("task"):
@@ -490,6 +528,41 @@ def invalidate_file_summary(state, path, workspace_root=None):
     return state
 
 
+def apply_plan_state_update(state, field, value, workspace_root=None):
+    """改进 E1：把一条 plan_state 更新落到 working.plan_state。
+
+    字符串字段 (current_plan / next_action / blocked_on) 走 newest-wins：
+      新值直接覆盖旧值，空值则清空。
+    列表字段 (open_questions / confirmed_findings) 走去重追加：
+      新条目附加到列表尾部，重复的会被去掉，最多保留 PLAN_STATE_LIST_LIMIT 条。
+    未识别的 field 原样返回，绝不抛异常，保证 durable promotion 管线
+    在意外输入下依然稳。
+    """
+    state = normalize_memory_state(state, workspace_root)
+    plan_state = state["working"].setdefault(
+        "plan_state",
+        {
+            "current_plan": "",
+            "next_action": "",
+            "blocked_on": "",
+            "open_questions": [],
+            "confirmed_findings": [],
+        },
+    )
+    field = str(field or "").strip()
+    text = clip(str(value or "").strip(), PLAN_STATE_ENTRY_LIMIT)
+    if field in PLAN_STATE_STRING_FIELDS:
+        plan_state[field] = text
+    elif field in PLAN_STATE_LIST_FIELDS:
+        if not text:
+            return state
+        items = list(plan_state.get(field, []) or [])
+        items = [item for item in items if item != text]
+        items.append(text)
+        plan_state[field] = _dedupe_preserve_order(items)[-PLAN_STATE_LIST_LIMIT:]
+    return state
+
+
 def invalidate_stale_file_summaries(state, workspace_root=None):
     state = normalize_memory_state(state, workspace_root)
     invalidated = []
@@ -580,10 +653,41 @@ def render_memory_text(state, workspace_root=None):
     else:
         lines.append("- file_summaries: -")
 
+    # 改进 E1：渲染 plan_state 五字段。任何字段非空才出现，
+    # 全部为空时整段隐藏，避免 memory dashboard 被空行撑膨胀。
+    plan_state = state["working"].get("plan_state") or {}
+    plan_lines = []
+    for field in PLAN_STATE_STRING_FIELDS:
+        value = str(plan_state.get(field, "")).strip()
+        if value:
+            plan_lines.append(f"- {field}: {value}")
+    for field in PLAN_STATE_LIST_FIELDS:
+        items = plan_state.get(field) or []
+        if items:
+            plan_lines.append(f"- {field}:")
+            for idx, item in enumerate(items, start=1):
+                plan_lines.append(f"  [{idx}] {item}")
+    if plan_lines:
+        lines.append("- plan_state:")
+        lines.extend(f"  {line}" for line in plan_lines)
+
     lines.append(f"- episodic_notes: {len(state['episodic_notes'])}")
     durable_topics = state.get("durable_topics", [])
     lines.append(f"- durable_topics: {', '.join(durable_topics) or '-'}")
     return "\n".join(lines)
+
+
+def _plan_state_is_empty(plan_state):
+    # 改进 E1：判断 plan_state 五字段是否全部为空。
+    if not isinstance(plan_state, dict):
+        return True
+    for field in PLAN_STATE_STRING_FIELDS:
+        if str(plan_state.get(field, "")).strip():
+            return False
+    for field in PLAN_STATE_LIST_FIELDS:
+        if plan_state.get(field):
+            return False
+    return True
 
 
 def is_effectively_empty(state, workspace_root=None):
@@ -593,6 +697,8 @@ def is_effectively_empty(state, workspace_root=None):
         and not state["working"]["recent_files"]
         and not state["episodic_notes"]
         and not state["file_summaries"]
+        # 改进 E1：如果 plan_state 里任何字段非空，也不再算 effectively empty。
+        and _plan_state_is_empty(state["working"].get("plan_state"))
     )
 
 
@@ -640,6 +746,11 @@ class LayeredMemory:
     def invalidate_stale_file_summaries(self):
         self.state, invalidated = invalidate_stale_file_summaries(self.state, self.workspace_root)
         return invalidated
+
+    def apply_plan_state_update(self, field, value):
+        # 改进 E1：把一条 plan_state 更新落进 working.plan_state。
+        self.state = apply_plan_state_update(self.state, field, value, self.workspace_root)
+        return self
 
     def retrieval_candidates(self, query, limit=3):
         return retrieval_candidates(self.state, query, limit=limit, workspace_root=self.workspace_root)

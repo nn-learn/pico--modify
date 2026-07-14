@@ -2,6 +2,11 @@
 
 可以把这个文件看成 agent 的能力白名单：模型能申请哪些动作、这些动作
 如何做参数校验，以及最终如何执行，都是在这里定义的。
+
+Batch2 改进 C1：每个工具在保留 `risky` 布尔的同时，追加一个
+`risk_class` 字段（read / write / execute / spawn / network）。
+`risk_class` 是可选的更细粒度视图；`risky` 仍然是主判定入口，
+保证 tool_executor 现有的所有分支和外部消费方零改动。
 """
 
 import shutil
@@ -15,31 +20,37 @@ BASE_TOOL_SPECS = {
     "list_files": {
         "schema": {"path": "str='.'"},
         "risky": False,
+        "risk_class": "read",
         "description": "List files in the workspace.",
     },
     "read_file": {
         "schema": {"path": "str", "start": "int=1", "end": "int=200"},
         "risky": False,
+        "risk_class": "read",
         "description": "Read a UTF-8 file by line range.",
     },
     "search": {
         "schema": {"pattern": "str", "path": "str='.'"},
         "risky": False,
+        "risk_class": "read",
         "description": "Search the workspace with rg or a simple fallback.",
     },
     "run_shell": {
         "schema": {"command": "str", "timeout": "int=20"},
         "risky": True,
+        "risk_class": "execute",
         "description": "Run a shell command in the repo root.",
     },
     "write_file": {
         "schema": {"path": "str", "content": "str"},
         "risky": True,
+        "risk_class": "write",
         "description": "Write a text file.",
     },
     "patch_file": {
         "schema": {"path": "str", "old_text": "str", "new_text": "str"},
         "risky": True,
+        "risk_class": "write",
         "description": "Replace one exact text block in a file.",
     },
 }
@@ -47,6 +58,7 @@ BASE_TOOL_SPECS = {
 DELEGATE_TOOL_SPEC = {
     "schema": {"task": "str", "max_steps": "int=3"},
     "risky": False,
+    "risk_class": "spawn",
     "description": "Ask a bounded read-only child agent to investigate.",
 }
 

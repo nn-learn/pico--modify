@@ -44,6 +44,19 @@ DURABLE_MEMORY_LINE_PATTERNS = (
     ("key-decisions", re.compile(r"^决策：\s*(.+)$")),
     ("dependency-facts", re.compile(r"^依赖：\s*(.+)$")),
     ("user-preferences", re.compile(r"^偏好：\s*(.+)$")),
+    # 改进 E1：把 PDF 05 章节点名的五个 plan_state 字段接进 durable promotion 管线。
+    # topic 命名为 "plan-state:字段名"，方便 promote_durable_memory 分流到
+    # apply_plan_state_update，而不是走原有的 durable_store。
+    ("plan-state:current_plan", re.compile(r"(?i)^Plan:\s*(.+)$")),
+    ("plan-state:next_action", re.compile(r"(?i)^Next:\s*(.+)$")),
+    ("plan-state:blocked_on", re.compile(r"(?i)^Blocked:\s*(.+)$")),
+    ("plan-state:open_questions", re.compile(r"(?i)^Question:\s*(.+)$")),
+    ("plan-state:confirmed_findings", re.compile(r"(?i)^Finding:\s*(.+)$")),
+    ("plan-state:current_plan", re.compile(r"^计划：\s*(.+)$")),
+    ("plan-state:next_action", re.compile(r"^下一步：\s*(.+)$")),
+    ("plan-state:blocked_on", re.compile(r"^卡点：\s*(.+)$")),
+    ("plan-state:open_questions", re.compile(r"^疑问：\s*(.+)$")),
+    ("plan-state:confirmed_findings", re.compile(r"^发现：\s*(.+)$")),
 )
 SECRET_SHAPED_TEXT_PATTERN = re.compile(r"(?i)(\b(api[_ -]?key|token|secret|password)\b|sk-[A-Za-z0-9_-]{6,})")
 
@@ -68,6 +81,7 @@ class Pico:
         secret_env_names=None,
         feature_flags=None,
         allowed_tools=None,
+        tool_approval_overrides=None,
     ):
         self.model_client = model_client
         self.workspace = workspace
@@ -85,6 +99,11 @@ class Pico:
         if feature_flags:
             self.feature_flags.update({str(key): bool(value) for key, value in feature_flags.items()})
         self.allowed_tools = self._normalize_allowed_tools(allowed_tools)
+        # 改进 C1+：Ask First 三档边界的 per-tool / per-risk-class 覆盖表。
+        # key 可以是工具名（例如 "run_shell"）或 risk_class（例如 "execute"），
+        # value 必须是全局 approval_policy 的三态之一：ask / auto / never。
+        # 未传或为空时，行为完全退回全局 approval_policy，保持向后兼容。
+        self.tool_approval_overrides = self._normalize_approval_overrides(tool_approval_overrides)
         self.run_store = run_store or RunStore(Path(workspace.repo_root) / ".pico" / "runs")
         self.session = session or {
             "id": datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6],
@@ -184,6 +203,31 @@ class Pico:
         normalized = tuple(str(name).strip() for name in allowed_tools)
         if not normalized or any(not name for name in normalized):
             raise ValueError("allowed_tools must be a non-empty sequence of tool names")
+        return normalized
+
+    @staticmethod
+    def _normalize_approval_overrides(overrides):
+        # 改进 C1+：把 per-tool / per-risk-class 的审批覆盖表规范化。
+        # None 直接返回 {}（等价于不启用覆盖，退回全局 approval_policy）。
+        # 传入 dict 时，key 必须是非空字符串（工具名或 risk_class 名），
+        # value 必须是三态之一 ask / auto / never，其它值直接拒绝，
+        # 保证 approve() 里的分支永远只处理合法值。
+        if overrides is None:
+            return {}
+        if not isinstance(overrides, dict):
+            raise ValueError("tool_approval_overrides must be a dict or None")
+        allowed_values = {"ask", "auto", "never"}
+        normalized = {}
+        for key, value in overrides.items():
+            key_str = str(key).strip()
+            value_str = str(value).strip()
+            if not key_str:
+                raise ValueError("tool_approval_overrides key must be a non-empty string")
+            if value_str not in allowed_values:
+                raise ValueError(
+                    f"tool_approval_overrides value for {key_str!r} must be one of {sorted(allowed_values)}"
+                )
+            normalized[key_str] = value_str
         return normalized
 
     def _apply_tool_allowlist(self, tools):
@@ -422,6 +466,52 @@ class Pico:
     def note_tool(self, name, args, result):
         self.update_memory_after_tool(name, args, result)
 
+    def record_high_value_note_for_tool(self, name, args, metadata):
+        """改进 E2：把高价值工具结论沉淀到 episodic notes。
+
+        与 update_memory_after_tool 互补：
+        那个函数只处理 read/write/patch 的文件摘要；这里则专门捕捉
+        跨轮更值得再看到的信号——shell 报错、测试失败、patch 成功。
+        全部走现有的 append_note 管线，不新增持久化路径。
+        任何异常都静默吞掉，保证 harness 主链路不受影响。
+        """
+        if not self.feature_enabled("memory"):
+            return
+        try:
+            metadata = metadata or {}
+            status = str(metadata.get("tool_status", "")).strip()
+            structured = metadata.get("structured") or {}
+            args = args or {}
+
+            if name == "run_shell":
+                command = str(args.get("command", "")).strip()
+                first_token = command.split(" ", 1)[0] if command else ""
+                exit_code = structured.get("exit_code")
+                is_test_cmd = any(
+                    token in command
+                    for token in ("pytest", "go test", "cargo test", "npm test", "make test")
+                )
+                if status in {"error", "partial_success"}:
+                    text = f"{first_token} exit_code={exit_code}"
+                    if command:
+                        text += f" (command: {command[:120]})"
+                    tags = ["shell-error", first_token] if first_token else ["shell-error"]
+                    if is_test_cmd:
+                        tags.append("test-failure")
+                    self.memory.append_note(text, tags=tuple(tags), source=name, kind="tool_error")
+
+            if name == "patch_file" and status == "ok":
+                path = str(args.get("path", "")).strip()
+                old_text = str(args.get("old_text", ""))[:40]
+                new_text = str(args.get("new_text", ""))[:40]
+                if path:
+                    text = f"patched {path}: {old_text} -> {new_text}"
+                    tags = ("patch-success", path)
+                    self.memory.append_note(text, tags=tags, source=name, kind="patch_success")
+        except Exception:
+            # 记忆沉淀是纯观测副作用，不能让它把主链路拉进异常分支。
+            return
+
     def record_process_note_for_tool(self, name, metadata):
         status = str(metadata.get("tool_status", "")).strip()
         if status not in {"partial_success", "error", "rejected"}:
@@ -492,12 +582,30 @@ class Pico:
 
     def promote_durable_memory(self, user_message, final_answer):
         promotions, rejections = self.extract_durable_promotions(user_message, final_answer)
-        promoted, superseded = self.memory.promote_durable(promotions)
+        # 改进 E1：把 topic 以 "plan-state:" 开头的项分流到 working.plan_state。
+        # 剩下的项继续走原有的 durable_store 管线，行为完全不变。
+        plan_state_updates = []
+        durable_promotions = []
+        for topic, note_text in promotions:
+            if isinstance(topic, str) and topic.startswith("plan-state:"):
+                field = topic.split(":", 1)[1].strip()
+                if field:
+                    plan_state_updates.append((topic, field, note_text))
+                continue
+            durable_promotions.append((topic, note_text))
+        plan_state_promoted = []
+        for topic, field, note_text in plan_state_updates:
+            self.memory.apply_plan_state_update(field, note_text)
+            plan_state_promoted.append(f"{topic}: {note_text}")
+        promoted, superseded = self.memory.promote_durable(durable_promotions)
+        # plan-state 分流的条目也计入 last_durable_promotions，
+        # 让 report/trace 消费方能观察到本轮总共提升了什么。
+        combined_promoted = list(plan_state_promoted) + list(promoted)
         self.session["memory"] = self.memory.to_dict()
-        self.last_durable_promotions = promoted
+        self.last_durable_promotions = combined_promoted
         self.last_durable_rejections = rejections
         self.last_durable_superseded = superseded
-        return promoted, rejections, superseded
+        return combined_promoted, rejections, superseded
 
     def ask(self, user_message):
         from .agent_loop import AgentLoop
@@ -631,15 +739,34 @@ class Pico:
     def approve(self, name, args):
         if self.read_only:
             return False
-        if self.approval_policy == "auto":
+        # 改进 C1+：先查 per-tool / per-risk-class 覆盖表，查到则用覆盖值；
+        # 查不到就退回全局 self.approval_policy。read_only 短路始终优先，
+        # 保证只读模式下任何工具都无法被 override 打开写入路径。
+        policy = self._resolve_effective_approval_policy(name)
+        if policy == "auto":
             return True
-        if self.approval_policy == "never":
+        if policy == "never":
             return False
         try:
             answer = input(f"approve {name} {json.dumps(args, ensure_ascii=True)}? [y/N] ")
         except EOFError:
             return False
         return answer.strip().lower() in {"y", "yes"}
+
+    def _resolve_effective_approval_policy(self, name):
+        # 改进 C1+：解析当前工具应该走哪一档审批策略。
+        # 匹配优先级：工具名 > 工具的 risk_class > 全局 approval_policy。
+        # 未启用覆盖或都不命中时，直接返回全局 approval_policy。
+        overrides = getattr(self, "tool_approval_overrides", None) or {}
+        if not overrides:
+            return self.approval_policy
+        if name in overrides:
+            return overrides[name]
+        tool = self.tools.get(name) if getattr(self, "tools", None) else None
+        risk_class = str((tool or {}).get("risk_class", "")).strip()
+        if risk_class and risk_class in overrides:
+            return overrides[risk_class]
+        return self.approval_policy
 
     @staticmethod
     def parse(raw):

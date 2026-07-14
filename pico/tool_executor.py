@@ -222,6 +222,14 @@ class ToolExecutor:
                 structured=_extract_structured_result(name, args, content),
             )
             agent.record_process_note_for_tool(name, metadata)
+            # 改进 E2：把高价值结论(shell 报错、测试失败、patch 成功)沉淀进 memory。
+            # 用 getattr 保护，兼容不定义该方法的 mock agent；异常静默不影响主链路。
+            high_value_recorder = getattr(agent, "record_high_value_note_for_tool", None)
+            if callable(high_value_recorder):
+                try:
+                    high_value_recorder(name, args, metadata)
+                except Exception:
+                    pass
             return ToolExecutionResult(content=content, metadata=metadata)
         except Exception as exc:
             after_snapshot = agent.capture_workspace_snapshot() if tool["risky"] else before_snapshot
