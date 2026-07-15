@@ -47,6 +47,8 @@ docs/*
 !docs/review-pack/README.md
 !docs/architecture/
 !docs/architecture/agent-harness-v1-overview.md
+!docs/improvement-plan/
+!docs/improvement-plan/pico-improvement-plan.md
 
 # OS files
 .DS_Store
