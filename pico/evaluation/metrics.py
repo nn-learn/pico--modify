@@ -17,6 +17,12 @@ DEFAULT_MEMORY_ABLATION_V2_PATH = Path("artifacts/memory-ablation-v2.json")
 DEFAULT_RECOVERY_ABLATION_V2_PATH = Path("artifacts/recovery-ablation-v2.json")
 DEFAULT_CORE_REPORT_PATH = Path("docs/metrics/pico-benchmark-core-report.md")
 
+# 改进 D3：把 cache 命中换算成直观收益用的占位常量。
+# 这里给的是保守的通用默认值，真实成本请按具体 provider 定价覆盖。
+# estimated_cost_saved_usd = cached_tokens × 单价 × 折扣。
+DEFAULT_INPUT_TOKEN_PRICE_USD = 0.0000005
+CACHE_DISCOUNT_RATIO = 0.5
+
 
 def _safe_mean(values):
     values = list(values)
@@ -131,6 +137,17 @@ def aggregate_run_artifacts(runs_root):
         for report in reports
         if "prefix_changed" in (report.get("prompt_metadata") or {})
     ]
+    # 改进 D3：把 cache 命中换算成更直观的收益，并统计 prefix 失效归因。
+    total_cached_tokens = sum(cached_tokens)
+    estimated_cost_saved_usd = round(
+        total_cached_tokens * DEFAULT_INPUT_TOKEN_PRICE_USD * CACHE_DISCOUNT_RATIO, 6
+    )
+    prefix_change_attribution = {"rules": 0, "tools": 0, "workspace": 0}
+    for report in reports:
+        parts = (report.get("prompt_metadata") or {}).get("prefix_changed_parts", []) or []
+        for part in parts:
+            if part in prefix_change_attribution:
+                prefix_change_attribution[part] += 1
     for report in reports:
         stop_reason = str(report.get("stop_reason", "")).strip()
         if stop_reason:
@@ -145,6 +162,10 @@ def aggregate_run_artifacts(runs_root):
         "cached_token_ratio": _safe_ratio(sum(cached_tokens), sum(input_tokens)),
         "avg_cached_tokens": _safe_mean(cached_tokens),
         "prefix_reuse_rate": _safe_ratio(sum(1 for reused in prefix_reused if reused), len(prefix_reused)),
+        # 改进 D3：直观收益指标 + prefix 失效归因。
+        "estimated_input_token_saved": total_cached_tokens,
+        "estimated_cost_saved_usd": estimated_cost_saved_usd,
+        "prefix_change_attribution": prefix_change_attribution,
         "tool_status_counts": tool_status_counts,
         "tool_name_counts": tool_name_counts,
         "security_event_counts": security_event_counts,

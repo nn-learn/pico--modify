@@ -17,6 +17,12 @@ class PromptPrefix:
     workspace_fingerprint: str
     tool_signature: str
     built_at: str
+    # 改进 D2：把整块 prefix 的指纹拆成三个子块指纹，
+    # 让 runtime/report 能回答"是规则、工具表面、还是工作区导致了 cache 失效"。
+    # 全部给默认值，保持旧的位置/关键字构造完全兼容。
+    rules_hash: str = ""
+    tools_hash: str = ""
+    workspace_hash: str = ""
 
 
 def tool_signature(tools):
@@ -85,10 +91,25 @@ def build_prompt_prefix(workspace, tools, built_at=None):
         """
     ).strip()
     signature = tool_signature(tools)
+    # 改进 D2：分别为规则壳、工具表面、工作区快照算子块指纹。
+    # 规则壳 = 完整 text 去掉 tool_text 段和 workspace 段之后的稳定骨架，
+    # 这里用组成片段直接算，避免再解析 text。
+    workspace_text = workspace.text()
+    rules_shell = text
+    if tool_text and tool_text in rules_shell:
+        rules_shell = rules_shell.replace(tool_text, "")
+    if workspace_text and workspace_text in rules_shell:
+        rules_shell = rules_shell.replace(workspace_text, "")
+    rules_hash = hashlib.sha256(rules_shell.encode("utf-8")).hexdigest()
+    tools_hash = hashlib.sha256(tool_text.encode("utf-8")).hexdigest()
+    workspace_hash = hashlib.sha256(workspace_text.encode("utf-8")).hexdigest()
     return PromptPrefix(
         text=text,
         hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
         workspace_fingerprint=workspace.fingerprint(),
         tool_signature=signature,
         built_at=built_at or now(),
+        rules_hash=rules_hash,
+        tools_hash=tools_hash,
+        workspace_hash=workspace_hash,
     )

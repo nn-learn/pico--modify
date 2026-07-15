@@ -37,6 +37,13 @@ DURABLE_TOPIC_DEFAULTS = {
         "summary": "Stable user preferences.",
         "tags": ["preference"],
     },
+    # batch3 改进 E4：跨任务的经验复用主题（Reflexion 式失败教训 + ExpeL 式成功配方）。
+    # 内容来自真实执行后的 final answer，因此自带 reflection grounding。
+    "task-experiences": {
+        "title": "Task Experiences",
+        "summary": "Cross-task lessons and recipes distilled from prior runs.",
+        "tags": ["lesson", "recipe"],
+    },
 }
 
 

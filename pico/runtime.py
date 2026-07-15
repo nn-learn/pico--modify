@@ -57,6 +57,13 @@ DURABLE_MEMORY_LINE_PATTERNS = (
     ("plan-state:blocked_on", re.compile(r"^卡点：\s*(.+)$")),
     ("plan-state:open_questions", re.compile(r"^疑问：\s*(.+)$")),
     ("plan-state:confirmed_findings", re.compile(r"^发现：\s*(.+)$")),
+    # batch3 改进 E4：Reflexion 式失败教训 + ExpeL 式成功配方。
+    # topic 命名为 "task-experiences"，走正常 durable_store 提升管线
+    # （不是 plan-state 分流），跨任务可被 retrieval_candidates 召回复用。
+    ("task-experiences", re.compile(r"(?i)^Lesson:\s*(.+)$")),
+    ("task-experiences", re.compile(r"(?i)^Recipe:\s*(.+)$")),
+    ("task-experiences", re.compile(r"^经验：\s*(.+)$")),
+    ("task-experiences", re.compile(r"^配方：\s*(.+)$")),
 )
 SECRET_SHAPED_TEXT_PATTERN = re.compile(r"(?i)(\b(api[_ -]?key|token|secret|password)\b|sk-[A-Za-z0-9_-]{6,})")
 
@@ -82,6 +89,7 @@ class Pico:
         feature_flags=None,
         allowed_tools=None,
         tool_approval_overrides=None,
+        prompt_cache_retention_policy="in_memory",
     ):
         self.model_client = model_client
         self.workspace = workspace
@@ -104,6 +112,13 @@ class Pico:
         # value 必须是全局 approval_policy 的三态之一：ask / auto / never。
         # 未传或为空时，行为完全退回全局 approval_policy，保持向后兼容。
         self.tool_approval_overrides = self._normalize_approval_overrides(tool_approval_overrides)
+        # 改进 D1：把 prompt_cache 的 retention 从硬编码 "in_memory" 提升为策略项。
+        # 合法值：in_memory（现状）/ session / None（不发 retention）。
+        # 非法值退回 in_memory，保证 agent_loop 里永远只发合法 retention。
+        if prompt_cache_retention_policy in ("in_memory", "session", None):
+            self.prompt_cache_retention_policy = prompt_cache_retention_policy
+        else:
+            self.prompt_cache_retention_policy = "in_memory"
         self.run_store = run_store or RunStore(Path(workspace.repo_root) / ".pico" / "runs")
         self.session = session or {
             "id": datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6],
@@ -132,6 +147,8 @@ class Pico:
         self.last_durable_promotions = []
         self.last_durable_rejections = []
         self.last_durable_superseded = []
+        # 改进 E3：durable 提升的溯源（每条带 run_id），供 report 消费。
+        self.last_durable_promotion_sources = []
         self._last_tool_result_metadata = {}
         self._last_prefix_refresh = {
             "workspace_changed": False,
@@ -255,8 +272,9 @@ class Pico:
         self.prefix = prefix_state.text
 
     def refresh_prefix(self, force=False):
-        previous_hash = getattr(getattr(self, "prefix_state", None), "hash", None)
-        previous_workspace_fingerprint = getattr(getattr(self, "prefix_state", None), "workspace_fingerprint", None)
+        previous_prefix_state = getattr(self, "prefix_state", None)
+        previous_hash = getattr(previous_prefix_state, "hash", None)
+        previous_workspace_fingerprint = getattr(previous_prefix_state, "workspace_fingerprint", None)
 
         # 工作区事实相对稳定，所以这里按整体刷新；
         # 只有这些事实真的变化了，才重建完整 prefix。
@@ -271,9 +289,19 @@ class Pico:
         if prefix_changed:
             self._apply_prefix_state(prefix_state)
 
+        # 改进 D2：对比三个子块指纹，得出到底是哪块导致 prefix 失效。
+        changed_parts = []
+        if previous_prefix_state is not None:
+            for part in ("rules_hash", "tools_hash", "workspace_hash"):
+                before = getattr(previous_prefix_state, part, "")
+                after = getattr(prefix_state, part, "")
+                if before != after:
+                    changed_parts.append(part.replace("_hash", ""))
+
         self._last_prefix_refresh = {
             "workspace_changed": workspace_changed,
             "prefix_changed": prefix_changed,
+            "changed_parts": changed_parts,
         }
         return dict(self._last_prefix_refresh)
 
@@ -371,6 +399,13 @@ class Pico:
                 "tool_signature": self.prefix_state.tool_signature,
                 "workspace_changed": refresh["workspace_changed"],
                 "prefix_changed": refresh["prefix_changed"],
+                # 改进 D2：prefix 分片指纹与本轮变化的子块，回答"哪块导致 cache 失效"。
+                "prefix_changed_parts": list(refresh.get("changed_parts", [])),
+                "prefix_rules_hash": getattr(self.prefix_state, "rules_hash", ""),
+                "prefix_tools_hash": getattr(self.prefix_state, "tools_hash", ""),
+                "prefix_workspace_hash": getattr(self.prefix_state, "workspace_hash", ""),
+                # 改进 D1：把当前 retention 策略也报出来供 report/metrics 观测。
+                "prompt_cache_retention_policy": getattr(self, "prompt_cache_retention_policy", "in_memory"),
                 "prompt_cache_supported": bool(getattr(self.model_client, "supports_prompt_cache", False)),
                 "resume_status": self.resume_state.get("status", CHECKPOINT_NONE_STATUS),
                 "stale_summary_invalidations": int(self.resume_state.get("stale_summary_invalidations", 0)),
@@ -605,6 +640,13 @@ class Pico:
         self.last_durable_promotions = combined_promoted
         self.last_durable_rejections = rejections
         self.last_durable_superseded = superseded
+        # 改进 E3（reflection grounding）：用一个并列字段记录每条提升的溯源，
+        # 不改动 last_durable_promotions 的既有格式（被 benchmark verifier 断言）。
+        # 这样 report 就能回答"这条记忆是哪次 run 沉淀下来的"。
+        run_id = str(getattr(self.current_task_state, "run_id", "") or "")
+        self.last_durable_promotion_sources = [
+            {"promotion": item, "run_id": run_id} for item in combined_promoted
+        ]
         return combined_promoted, rejections, superseded
 
     def ask(self, user_message):
@@ -673,6 +715,8 @@ class Pico:
             "durable_promotions": list(self.last_durable_promotions),
             "durable_rejections": list(self.last_durable_rejections),
             "durable_superseded": list(self.last_durable_superseded),
+            # 改进 E3：每条 durable 提升的溯源（run_id），支撑 reflection grounding。
+            "durable_promotion_sources": list(self.last_durable_promotion_sources),
             "redacted_env": self.detected_secret_env_summary(),
         }
 

@@ -116,7 +116,10 @@ class AgentLoop:
             if getattr(agent.model_client, "supports_prompt_cache", False):
                 # 只有后端明确支持时，才把稳定前缀的 hash 作为 cache key 发出去。
                 prompt_cache_key = prompt_metadata.get("prompt_cache_key")
-                prompt_cache_retention = "in_memory"
+                # 改进 D1：retention 从策略项读取，默认 in_memory（与旧行为一致）。
+                prompt_cache_retention = getattr(
+                    agent, "prompt_cache_retention_policy", "in_memory"
+                )
             model_started_at = time.monotonic()
             raw = agent.model_client.complete(
                 prompt,

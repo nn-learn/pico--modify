@@ -299,6 +299,74 @@ def summarize_rows(rows):
     }
 
 
+def _percentile(sorted_values, pct):
+    # 纯 Python 百分位（最近秩法），不引入 numpy。
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    rank = pct / 100.0 * (len(sorted_values) - 1)
+    low = int(rank)
+    high = min(low + 1, len(sorted_values) - 1)
+    frac = rank - low
+    return float(sorted_values[low] + (sorted_values[high] - sorted_values[low]) * frac)
+
+
+def _stability_of(values):
+    values = [float(v) for v in values]
+    n = len(values)
+    if n == 0:
+        return {"count": 0, "mean": 0.0, "std": 0.0, "p50": 0.0, "p95": 0.0, "min": 0.0, "max": 0.0, "stability_score": 1.0}
+    mean = sum(values) / n
+    var = sum((v - mean) ** 2 for v in values) / n
+    std = var ** 0.5
+    ordered = sorted(values)
+    stability_score = 1.0 if mean == 0 else max(0.0, 1.0 - std / mean)
+    return {
+        "count": n,
+        "mean": mean,
+        "std": std,
+        "p50": _percentile(ordered, 50),
+        "p95": _percentile(ordered, 95),
+        "min": ordered[0],
+        "max": ordered[-1],
+        "stability_score": stability_score,
+    }
+
+
+def summarize_stability(rows):
+    """改进 H3：给 benchmark rows 补一层稳定性/方差视角。
+
+    现有 summarize_rows 只回答"过了几个"；这里回答"过程有多稳"——
+    tool_steps / attempts 的 mean / std / p50 / p95 / stability_score，
+    以及按 task_id 分组的 pass_rate 波动。适合对多次重复运行做稳定性对比。
+    纯 Python 实现，不引入 numpy，也不改动 summarize_rows。
+    """
+    rows = list(rows)
+    tool_steps = [int(row.get("tool_steps", 0)) for row in rows]
+    attempts = [int(row.get("attempts", 0)) for row in rows]
+
+    per_task = {}
+    for row in rows:
+        task_id = str(row.get("id", "")).strip()
+        if not task_id:
+            continue
+        passed = bool(row.get("passed") or row.get("status") == "pass")
+        bucket = per_task.setdefault(task_id, {"total": 0, "passed": 0})
+        bucket["total"] += 1
+        bucket["passed"] += 1 if passed else 0
+    per_task_pass_rates = [
+        b["passed"] / b["total"] for b in per_task.values() if b["total"]
+    ]
+
+    return {
+        "tool_steps": _stability_of(tool_steps),
+        "attempts": _stability_of(attempts),
+        "per_task_pass_rate": _stability_of(per_task_pass_rates),
+        "task_count": len(per_task),
+    }
+
+
 def _checkpoint_payload(
     checkpoint_id,
     current_goal,
