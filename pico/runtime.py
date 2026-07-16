@@ -64,6 +64,11 @@ DURABLE_MEMORY_LINE_PATTERNS = (
     ("task-experiences", re.compile(r"(?i)^Recipe:\s*(.+)$")),
     ("task-experiences", re.compile(r"^经验：\s*(.+)$")),
     ("task-experiences", re.compile(r"^配方：\s*(.+)$")),
+    # batch7 改进：从成功轨迹蒸馏出的结构化 skill template。
+    # topic 命名为 "distilled-skills"，同样走正常 durable_store 提升管线，
+    # 跨任务可被 retrieval_candidates 召回复用。
+    ("distilled-skills", re.compile(r"(?i)^Skill:\s*(.+)$")),
+    ("distilled-skills", re.compile(r"^技能：\s*(.+)$")),
 )
 SECRET_SHAPED_TEXT_PATTERN = re.compile(r"(?i)(\b(api[_ -]?key|token|secret|password)\b|sk-[A-Za-z0-9_-]{6,})")
 

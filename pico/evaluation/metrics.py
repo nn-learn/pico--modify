@@ -186,6 +186,12 @@ def aggregate_run_artifacts(runs_root, task_categories=None):
                 ),
             }
 
+    # batch7 改进：经验跨任务复用率（task-experiences / distilled-skills 通道）。
+    # 懒加载 skill_distiller 以避免 import 环；取不到数据时返回 0.0。
+    from ..skill_distiller import compute_experience_reuse_rate
+
+    experience_reuse_rate = compute_experience_reuse_rate(reports)
+
     return {
         "run_count": len(reports) if reports else len(run_dirs),
         "avg_tool_steps": _safe_mean(tool_steps),
@@ -200,6 +206,7 @@ def aggregate_run_artifacts(runs_root, task_categories=None):
         "estimated_cost_saved_usd": estimated_cost_saved_usd,
         "prefix_change_attribution": prefix_change_attribution,
         "per_category_metrics": per_category_metrics,
+        "experience_reuse_rate": experience_reuse_rate,
         "tool_status_counts": tool_status_counts,
         "tool_name_counts": tool_name_counts,
         "security_event_counts": security_event_counts,

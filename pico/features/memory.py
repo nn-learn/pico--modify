@@ -44,6 +44,13 @@ DURABLE_TOPIC_DEFAULTS = {
         "summary": "Cross-task lessons and recipes distilled from prior runs.",
         "tags": ["lesson", "recipe"],
     },
+    # batch7 改进：从成功轨迹自动蒸馏出的可复用 skill template（Trace2Skill 式）。
+    # 与 task-experiences 并列，但专门承载"结构化的工具调用序列配方"。
+    "distilled-skills": {
+        "title": "Distilled Skills",
+        "summary": "Auto-extracted skill templates from successful task traces.",
+        "tags": ["skill", "template", "recipe"],
+    },
 }
 
 
