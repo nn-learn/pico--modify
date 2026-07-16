@@ -88,7 +88,7 @@ def _infer_run_duration_ms(events):
     return max(0.0, (end_dt - start_dt).total_seconds() * 1000.0)
 
 
-def aggregate_run_artifacts(runs_root):
+def aggregate_run_artifacts(runs_root, task_categories=None):
     runs_root = Path(runs_root)
     run_dirs = sorted(path for path in runs_root.glob("*") if path.is_dir())
     reports = []
@@ -153,6 +153,39 @@ def aggregate_run_artifacts(runs_root):
         if stop_reason:
             stop_reasons[stop_reason] = stop_reasons.get(stop_reason, 0) + 1
 
+    # batch5 改进：可选的 per-category 指标，供 evolution_contract.evaluate_contracts
+    # 做按任务类别的归因（回答"改了 middleware 后 navigation 变好但 debug 变差"）。
+    per_category_metrics = {}
+    if task_categories:
+        report_by_task = {}
+        for report in reports:
+            task_id = str(report.get("task_id", "")).strip()
+            if task_id:
+                report_by_task.setdefault(task_id, []).append(report)
+        for category, task_ids in task_categories.items():
+            subset = []
+            for task_id in task_ids:
+                subset.extend(report_by_task.get(str(task_id), []))
+            if not subset:
+                per_category_metrics[category] = {
+                    "run_count": 0,
+                    "pass_rate": 0.0,
+                    "avg_tool_steps": 0.0,
+                    "avg_attempts": 0.0,
+                    "avg_prompt_chars": 0.0,
+                }
+                continue
+            done = sum(1 for r in subset if str(r.get("status", "")) == "done")
+            per_category_metrics[category] = {
+                "run_count": len(subset),
+                "pass_rate": _safe_ratio(done, len(subset)),
+                "avg_tool_steps": _safe_mean([int(r.get("tool_steps", 0)) for r in subset]),
+                "avg_attempts": _safe_mean([int(r.get("attempts", 0)) for r in subset]),
+                "avg_prompt_chars": _safe_mean(
+                    [int((r.get("prompt_metadata") or {}).get("prompt_chars", 0)) for r in subset]
+                ),
+            }
+
     return {
         "run_count": len(reports) if reports else len(run_dirs),
         "avg_tool_steps": _safe_mean(tool_steps),
@@ -166,6 +199,7 @@ def aggregate_run_artifacts(runs_root):
         "estimated_input_token_saved": total_cached_tokens,
         "estimated_cost_saved_usd": estimated_cost_saved_usd,
         "prefix_change_attribution": prefix_change_attribution,
+        "per_category_metrics": per_category_metrics,
         "tool_status_counts": tool_status_counts,
         "tool_name_counts": tool_name_counts,
         "security_event_counts": security_event_counts,

@@ -75,9 +75,20 @@ class RunStore:
             handle.write("\n")
         return path
 
-    def write_report(self, task_state, report):
+    def write_report(self, task_state, report, evolution_contracts=None):
         path = self.report_path(task_state)
         path.parent.mkdir(parents=True, exist_ok=True)
+        # batch5 改进：可选把 evolution contracts 挂到 report 上。
+        # 不传时 report 内容与之前逐字节一致；传入时不修改调用方的原 dict。
+        if evolution_contracts is not None:
+            report = dict(report)
+            serialized = []
+            for contract in evolution_contracts:
+                if hasattr(contract, "to_dict"):
+                    serialized.append(contract.to_dict())
+                else:
+                    serialized.append(contract)
+            report["evolution_contracts"] = serialized
         # 改进 G1：给 report 打上 schema_version。
         self._write_json_atomic(path, _stamp_schema_version(report))
         return path
