@@ -90,6 +90,7 @@ class Pico:
         allowed_tools=None,
         tool_approval_overrides=None,
         policy_rules=None,
+        middleware_config=None,
         prompt_cache_retention_policy="in_memory",
     ):
         self.model_client = model_client
@@ -117,6 +118,10 @@ class Pico:
         # 仅作为 harness_workspace 导出 policy 组件时的首选来源，
         # 不接入 approve()/validate_tool() 主链路——保持行为完全不变。
         self.policy_rules = policy_rules
+        # batch6 改进：可选挂载一份 MiddlewareConfig（context compression /
+        # loop detection / critical events 的参数化本体）。默认 None 时
+        # ContextManager / AgentLoop 全部回退现有硬编码，行为逐字节不变。
+        self.middleware_config = middleware_config
         # 改进 D1：把 prompt_cache 的 retention 从硬编码 "in_memory" 提升为策略项。
         # 合法值：in_memory（现状）/ session / None（不发 retention）。
         # 非法值退回 in_memory，保证 agent_loop 里永远只发合法 retention。
@@ -142,7 +147,7 @@ class Pico:
         self.tool_executor = ToolExecutor(self)
         self.prefix_state = self.build_prefix()
         self.prefix = self.prefix_state.text
-        self.context_manager = ContextManager(self)
+        self.context_manager = ContextManager(self, middleware_config=self.middleware_config)
         self.resume_state = self.evaluate_resume_state()
         self.session_path = self.session_store.save(self.session)
         self.current_task_state = None
@@ -422,6 +427,13 @@ class Pico:
                 # 改进 D1：把当前 retention 策略也报出来供 report/metrics 观测。
                 "prompt_cache_retention_policy": getattr(self, "prompt_cache_retention_policy", "in_memory"),
                 "prompt_cache_supported": bool(getattr(self.model_client, "supports_prompt_cache", False)),
+                # batch6 改进：报出当前 middleware 配置指纹，供 metrics 区分 A/B 实验。
+                "middleware_config_hash": (
+                    self.middleware_config.config_hash()
+                    if getattr(self, "middleware_config", None) is not None
+                    and hasattr(self.middleware_config, "config_hash")
+                    else ""
+                ),
                 "resume_status": self.resume_state.get("status", CHECKPOINT_NONE_STATUS),
                 "stale_summary_invalidations": int(self.resume_state.get("stale_summary_invalidations", 0)),
                 "stale_paths": list(self.resume_state.get("stale_paths", [])),
@@ -698,10 +710,15 @@ class Pico:
     def repeated_tool_call(self, name, args):
         # agent 很常见的一种坏循环，是在没有新信息的情况下反复发起同一调用。
         # 这里提前挡掉最简单的这种循环。
+        # batch6 改进：检查窗口大小改为可配置，无配置时回退 2（与现有逐字节一致）。
+        _mw = getattr(self, "middleware_config", None)
+        _loop_cfg = getattr(_mw, "loop_detection", None)
+        window = getattr(_loop_cfg, "check_window", 2)
+        window = max(2, int(window))
         tool_events = [item for item in self.session["history"] if item["role"] == "tool"]
-        if len(tool_events) < 2:
+        if len(tool_events) < window:
             return False
-        recent = tool_events[-2:]
+        recent = tool_events[-window:]
         return all(item["name"] == name and item["args"] == args for item in recent)
 
     @staticmethod

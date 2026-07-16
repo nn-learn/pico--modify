@@ -66,8 +66,23 @@ class ContextManager:
         section_budgets=None,
         section_floors=None,
         reduction_order=None,
+        middleware_config=None,
     ):
         self.agent = agent
+        # batch6 改进：middleware 参数化。当提供 middleware_config 时，
+        # 用它的 compression 段作为默认来源；但显式传入的关键字参数仍然优先，
+        # 保证既能被配置驱动，又不破坏现有显式构造。
+        self._middleware_config = middleware_config
+        mw_compression = getattr(middleware_config, "compression", None)
+        if mw_compression is not None:
+            if total_budget == DEFAULT_TOTAL_BUDGET:
+                total_budget = mw_compression.total_budget
+            if section_budgets is None:
+                section_budgets = dict(mw_compression.section_budgets)
+            if section_floors is None:
+                section_floors = dict(mw_compression.section_floors)
+            if reduction_order is None:
+                reduction_order = tuple(mw_compression.reduction_order)
         self.total_budget = int(total_budget)
         self.section_budgets = dict(DEFAULT_SECTION_BUDGETS)
         if section_budgets:
@@ -316,7 +331,9 @@ class ContextManager:
             )
 
         # 优先保留最近的历史，因为下一步决策通常最依赖刚刚发生的工具结果。
-        recent_window = 6
+        # batch6 改进：最近窗口大小改为可配置，无配置时回退 6。
+        mw_compression = getattr(self._middleware_config, "compression", None)
+        recent_window = getattr(mw_compression, "recent_window", 6)
         recent_start = max(0, len(history) - recent_window)
         history_entries, history_details = self._compressed_history_entries(history, recent_start)
         rendered_entries = []
@@ -364,6 +381,11 @@ class ContextManager:
     def _compressed_history_entries(self, history, recent_start):
         entries = []
         seen_older_reads = set()
+        # batch6 改进：关键事件预算 / 旧非关键条目预算改为可配置，
+        # 无 middleware_config 时逐字节回退现有的 240 / 60。
+        mw_compression = getattr(self._middleware_config, "compression", None)
+        critical_budget = getattr(mw_compression, "critical_event_budget", 240)
+        older_line_limit = getattr(mw_compression, "older_entry_line_limit", 60)
         details = {
             "older_entries_count": 0,
             "collapsed_duplicate_reads": 0,
@@ -403,7 +425,7 @@ class ContextManager:
                 # 直接用中等预算完整渲染，避免 summarization drift 丢掉修复关键点。
                 if self._is_critical_tool_event(item):
                     entries.append(
-                        {"recent": False, "lines": self._render_history_item(item, 240)}
+                        {"recent": False, "lines": self._render_history_item(item, critical_budget)}
                     )
                     details["older_entries_count"] += 1
                     details["preserved_critical_count"] += 1
@@ -414,7 +436,7 @@ class ContextManager:
                 details["summarized_tool_count"] += 1
                 continue
 
-            entries.append({"recent": False, "lines": self._render_history_item(item, 60)})
+            entries.append({"recent": False, "lines": self._render_history_item(item, older_line_limit)})
 
         return entries, details
 
@@ -426,19 +448,30 @@ class ContextManager:
         2. content 以 "error:" 开头 —— 结果本身是错误信息
         3. write_file / patch_file 且 content 未以 "error:" 开头 —— 关键工作区改动
         任何解析异常都当作"不关键"，退回旧的摘要路径，保证不引入回归。
+
+        batch6 改进：三条规则各自可被 middleware_config.critical_events 开关，
+        无配置时全部为 True 且大小写不敏感，与现有行为逐字节一致。
         """
+        cfg = getattr(self._middleware_config, "critical_events", None)
+        detect_shell = getattr(cfg, "detect_shell_failures", True)
+        detect_error = getattr(cfg, "detect_error_prefix", True)
+        detect_write = getattr(cfg, "detect_write_changes", True)
+        case_sensitive = getattr(cfg, "error_prefix_case_sensitive", False)
         try:
             name = str(item.get("name", "")).strip()
             content = str(item.get("content", ""))
-            content_lower = content.strip().lower()
-            if content_lower.startswith("error:"):
+            if case_sensitive:
+                starts_with_error = content.strip().startswith("error:")
+            else:
+                starts_with_error = content.strip().lower().startswith("error:")
+            if detect_error and starts_with_error:
                 return True
-            if name == "run_shell":
+            if detect_shell and name == "run_shell":
                 match = re.search(r"exit_code:\s*(-?\d+)", content)
                 if match and int(match.group(1)) != 0:
                     return True
                 return False
-            if name in {"write_file", "patch_file"} and not content_lower.startswith("error:"):
+            if detect_write and name in {"write_file", "patch_file"} and not starts_with_error:
                 return True
         except Exception:
             return False

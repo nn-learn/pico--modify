@@ -36,7 +36,14 @@ class AgentLoop:
 
         tool_steps = 0
         attempts = 0
-        max_attempts = max(agent.max_steps * 3, agent.max_steps + 4)
+        # batch6 改进：max_attempts 公式改为可配置（middleware_config.loop_detection）。
+        # 无配置时逐字节回退现有的 max(max_steps*3, max_steps+4)。
+        _mw = getattr(agent, "middleware_config", None)
+        _loop_cfg = getattr(_mw, "loop_detection", None)
+        if _loop_cfg is not None:
+            max_attempts = _loop_cfg.resolve_max_attempts(agent.max_steps)
+        else:
+            max_attempts = max(agent.max_steps * 3, agent.max_steps + 4)
         # 改进 B1：跟踪 retry 分支里两类主要失败信号，用于在达到 retry 上限时
         # 选择更细的 STOP_REASON。这里的计数只是观察，不改变停机条件本身。
         empty_response_count = 0
