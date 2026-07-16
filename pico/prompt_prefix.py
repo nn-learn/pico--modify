@@ -23,6 +23,10 @@ class PromptPrefix:
     rules_hash: str = ""
     tools_hash: str = ""
     workspace_hash: str = ""
+    # batch4 改进：把规则壳的纯文本单独保存，
+    # 让 harness_workspace 能直接导出 system_prompt 组件而无需反向解析 text。
+    # 默认空串，保持旧构造完全兼容。
+    rules_text: str = ""
 
 
 def tool_signature(tools):
@@ -112,4 +116,5 @@ def build_prompt_prefix(workspace, tools, built_at=None):
         rules_hash=rules_hash,
         tools_hash=tools_hash,
         workspace_hash=workspace_hash,
+        rules_text=rules_shell,
     )

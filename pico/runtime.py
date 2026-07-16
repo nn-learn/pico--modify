@@ -89,6 +89,7 @@ class Pico:
         feature_flags=None,
         allowed_tools=None,
         tool_approval_overrides=None,
+        policy_rules=None,
         prompt_cache_retention_policy="in_memory",
     ):
         self.model_client = model_client
@@ -112,6 +113,10 @@ class Pico:
         # value 必须是全局 approval_policy 的三态之一：ask / auto / never。
         # 未传或为空时，行为完全退回全局 approval_policy，保持向后兼容。
         self.tool_approval_overrides = self._normalize_approval_overrides(tool_approval_overrides)
+        # batch4 改进：可选挂载一份 PolicyRules（batch3 policy.py 的组件）。
+        # 仅作为 harness_workspace 导出 policy 组件时的首选来源，
+        # 不接入 approve()/validate_tool() 主链路——保持行为完全不变。
+        self.policy_rules = policy_rules
         # 改进 D1：把 prompt_cache 的 retention 从硬编码 "in_memory" 提升为策略项。
         # 合法值：in_memory（现状）/ session / None（不发 retention）。
         # 非法值退回 in_memory，保证 agent_loop 里永远只发合法 retention。
@@ -304,6 +309,16 @@ class Pico:
             "changed_parts": changed_parts,
         }
         return dict(self._last_prefix_refresh)
+
+    def export_harness_workspace(self):
+        """batch4 改进：导出当前 harness 的七个组件清单（AHE component observability）。
+
+        懒加载 harness_workspace 以避免任何潜在的 import 环。
+        纯读取，不改动 agent 状态。
+        """
+        from .harness_workspace import export_workspace
+
+        return export_workspace(self)
 
     def memory_text(self):
         return self.memory.render_memory_text()
