@@ -42,6 +42,29 @@ def test_redact_artifact_recurses_through_values_and_secret_keys():
     assert redacted["payload"] == [REDACTED_VALUE, {"nested": REDACTED_VALUE}]
 
 
+def test_redact_artifact_covers_runtime_safety_trace_fields():
+    secret = "runtime-safety-secret"
+    artifact = {
+        "reason": secret,
+        "metadata": {"decision": secret},
+        "environment": {"image": secret},
+        "stderr": secret,
+    }
+
+    redacted = redact_artifact(
+        artifact,
+        env={"PICO_RUNTIME_SECRET": secret},
+        secret_env_names={"PICO_RUNTIME_SECRET"},
+    )
+
+    assert redacted == {
+        "reason": REDACTED_VALUE,
+        "metadata": {"decision": REDACTED_VALUE},
+        "environment": {"image": REDACTED_VALUE},
+        "stderr": REDACTED_VALUE,
+    }
+
+
 def test_shell_env_uses_allowlist_and_sets_pwd_with_path_fallback(tmp_path):
     env = {"PATH": "/usr/bin", "HOME": "/home/user", "SECRET": "nope"}
 

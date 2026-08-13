@@ -4,6 +4,7 @@ import pytest
 
 from pico import FakeModelClient, Pico, SessionStore, WorkspaceContext
 from pico.evaluation.evaluator import BenchmarkEvaluator, validate_benchmark
+from pico.tools import BASE_TOOL_SPECS
 
 
 def build_agent(tmp_path, allowed_tools=None):
@@ -27,6 +28,19 @@ def test_allowed_tools_filter_prompt_and_reject_direct_execution(tmp_path):
     assert "- read_file(" in prompt
     assert "- run_shell(" not in prompt
     assert agent.run_tool("run_shell", {"command": "echo hi", "timeout": 20}) == "error: tool 'run_shell' is not allowed in this run"
+
+
+def test_run_shell_prompt_explains_network_approval_and_defaults_off(tmp_path):
+    agent = build_agent(tmp_path)
+    prompt = agent.prompt("Run the tests")
+    example = agent.tool_example("run_shell")
+
+    assert agent.tools["run_shell"]["description"] == BASE_TOOL_SPECS["run_shell"]["description"]
+    assert "network: bool=false" in prompt
+    assert "network=true" in prompt
+    assert "approval" in prompt
+    assert '"network":false' in example
+    assert BASE_TOOL_SPECS["run_shell"]["description"] in prompt
 
 
 def test_allowed_tools_reject_unknown_tool_at_construction(tmp_path):

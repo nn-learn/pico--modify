@@ -17,16 +17,35 @@ from .features import memory as memorylib
 from . import security as securitylib
 from .context_manager import ContextManager
 from .checkpoint import CHECKPOINT_NONE_STATUS
+from .docker_environment import DockerEnvironment
+from .environment import LocalEnvironment
+from .policy import PolicyEngine
 from .prompt_prefix import build_prompt_prefix, tool_signature
 from .run_store import RunStore
 from .security import REDACTED_VALUE
 from .session_store import SessionStore
 from .tool_context import ToolContext
 from .tool_executor import ToolExecutor
+from .trace_schema import normalize_trace_event
 from . import tools as toolkit
 from .workspace import IGNORED_PATH_NAMES, MAX_HISTORY, WorkspaceContext, clip, now
 
-DEFAULT_SHELL_ENV_ALLOWLIST = ("HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "PWD", "SHELL", "TERM", "TMPDIR", "TMP", "TEMP", "USER")
+DEFAULT_SHELL_ENV_ALLOWLIST = (
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LOGNAME",
+    "PATH",
+    "PWD",
+    "SHELL",
+    "SYSTEMROOT",
+    "TERM",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USER",
+)
 DEFAULT_FEATURE_FLAGS = {
     "memory": True,
     "relevant_memory": True,
@@ -68,10 +87,32 @@ class Pico:
         secret_env_names=None,
         feature_flags=None,
         allowed_tools=None,
+        environment=None,
+        workspace_mode="direct",
+        workspace_backend="auto",
+        execution_mode="command",
+        apply_changes="ask",
+        max_repair_rounds=2,
+        verification_file=".pico/verification.json",
+        cache_mode="read-write",
+        request_id_factory=None,
+        environment_type="local",
+        sandbox_config=None,
+        policy_engine=None,
     ):
         self.model_client = model_client
         self.workspace = workspace
-        self.root = Path(workspace.repo_root)
+        self.project_root = Path(workspace.repo_root).resolve()
+        self.root = self.project_root
+        self.policy_engine = (
+            policy_engine
+            if policy_engine is not None
+            else PolicyEngine.from_project(
+                self.root / ".pico" / "policy.json",
+                active_policy_path=".pico/policy.json",
+            )
+        )
+        self.request_id_factory = request_id_factory or (lambda: "req_" + uuid.uuid4().hex)
         self.session_store = session_store
         self.approval_policy = approval_policy
         self.max_steps = max_steps
@@ -79,8 +120,55 @@ class Pico:
         self.depth = depth
         self.max_depth = max_depth
         self.read_only = read_only
+        runtime_choices = {
+            "workspace_mode": (workspace_mode, {"auto", "direct", "staged"}),
+            "workspace_backend": (workspace_backend, {"auto", "snapshot", "git-worktree"}),
+            "execution_mode": (execution_mode, {"command", "task"}),
+            "apply_changes": (apply_changes, {"ask", "auto", "never"}),
+            "cache_mode": (cache_mode, {"off", "read", "read-write"}),
+        }
+        for field_name, (value, allowed) in runtime_choices.items():
+            if value not in allowed:
+                expected = ", ".join(sorted(allowed))
+                raise ValueError(f"{field_name} must be one of {expected}")
+            setattr(self, field_name, value)
+        if type(max_repair_rounds) is not int or not 0 <= max_repair_rounds <= 10:
+            raise ValueError("max_repair_rounds must be in [0, 10]")
+        self.max_repair_rounds = max_repair_rounds
+        self.verification_file = str(verification_file)
+        self.runtime_settings = {
+            "workspace_mode": self.workspace_mode,
+            "workspace_backend": self.workspace_backend,
+            "execution_mode": self.execution_mode,
+            "apply_changes": self.apply_changes,
+            "max_repair_rounds": self.max_repair_rounds,
+            "verification_file": self.verification_file,
+            "cache_mode": self.cache_mode,
+        }
         self.shell_env_allowlist = tuple(shell_env_allowlist or DEFAULT_SHELL_ENV_ALLOWLIST)
         self.secret_env_names = {str(name).upper() for name in (secret_env_names or ())}
+        if environment is not None:
+            self.environment = environment
+        elif environment_type == "local":
+            self.environment = LocalEnvironment(
+                root=self.root,
+                path_resolver=self.path,
+                shell_env_provider=self.shell_env,
+            )
+        elif environment_type == "docker":
+            self.environment = DockerEnvironment(
+                root=self.root,
+                config=sandbox_config,
+                path_resolver=self.path,
+                shell_env_provider=self.shell_env,
+                execution_mode=self.execution_mode,
+                cache_mode=self.cache_mode,
+            )
+            self.environment.preflight()
+        else:
+            raise ValueError(
+                f"unknown environment type: {environment_type}. expected local or docker"
+            )
         self.feature_flags = dict(DEFAULT_FEATURE_FLAGS)
         if feature_flags:
             self.feature_flags.update({str(key): bool(value) for key, value in feature_flags.items()})
@@ -93,6 +181,7 @@ class Pico:
             "history": [],
             "memory": memorylib.default_memory_state(),
         }
+        self.session = self.redact_artifact(self.session)
         self._ensure_session_shape()
         self.memory = memorylib.LayeredMemory(
             self.session.setdefault("memory", memorylib.default_memory_state()),
@@ -100,7 +189,7 @@ class Pico:
         )
         self.session["memory"] = self.memory.to_dict()
         self.tools = self._apply_tool_allowlist(self.build_tools())
-        self.tool_executor = ToolExecutor(self)
+        self.tool_executor = ToolExecutor(self, request_id_factory=self.request_id_factory)
         self.prefix_state = self.build_prefix()
         self.prefix = self.prefix_state.text
         self.context_manager = ContextManager(self)
@@ -108,12 +197,21 @@ class Pico:
         self.session_path = self.session_store.save(self.session)
         self.current_task_state = None
         self.current_run_dir = None
+        self.current_run_workspace = None
+        self.current_run_context = None
+        self.current_changeset = None
+        self.current_apply_result = None
+        self.current_verification_contract = None
+        self.current_verification_result = None
+        self.current_container_cleanup = None
+        self.capability_grants = {}
         self.last_prompt_metadata = {}
         self.last_completion_metadata = {}
         self.last_durable_promotions = []
         self.last_durable_rejections = []
         self.last_durable_superseded = []
         self._last_tool_result_metadata = {}
+        self._trace_sequences = {}
         self._last_prefix_refresh = {
             "workspace_changed": False,
             "prefix_changed": False,
@@ -147,6 +245,12 @@ class Pico:
 
     def current_runtime_identity(self):
         return checkpointlib.current_runtime_identity(self)
+
+    def runtime_safety_metadata(self):
+        return {
+            "environment": self.environment.describe(),
+            "policy": self.policy_engine.describe(),
+        }
 
     def checkpoint_state(self):
         return checkpointlib.checkpoint_state(self)
@@ -270,7 +374,7 @@ class Pico:
         return prompt
 
     def record(self, item):
-        self.session["history"].append(item)
+        self.session["history"].append(self.redact_artifact(item))
         self.session_path = self.session_store.save(self.session)
 
     @staticmethod
@@ -338,9 +442,16 @@ class Pico:
         return prompt, metadata
 
     def emit_trace(self, task_state, event, payload=None):
-        payload = self.redact_artifact(payload or {})
-        payload["event"] = event
-        payload["created_at"] = now()
+        sequence = self._trace_sequences.get(task_state.run_id, 0) + 1
+        self._trace_sequences[task_state.run_id] = sequence
+        payload = normalize_trace_event(
+            event=event,
+            payload=payload,
+            run_id=task_state.run_id,
+            task_id=task_state.task_id,
+            sequence=sequence,
+        )
+        payload = self.redact_artifact(payload)
         # trace 是运行中的逐事件时间线，适合回答“这一轮 agent 到底做了什么”。
         self.run_store.append_trace(task_state, payload)
         return payload
@@ -380,7 +491,7 @@ class Pico:
         return changed_paths, summaries
 
     def create_checkpoint(self, task_state, user_message, trigger):
-        return checkpointlib.create_checkpoint(self, task_state, user_message, trigger)
+        return checkpointlib.create_checkpoint(self, task_state, self.redact_text(user_message), trigger)
 
     def infer_next_step(self, task_state):
         return checkpointlib.infer_next_step(task_state)
@@ -403,6 +514,8 @@ class Pico:
         """
         if not self.feature_enabled("memory"):
             return
+        args = self.redact_artifact(args or {})
+        result = self.redact_text(result)
         path = args.get("path")
         if not path:
             return
@@ -491,7 +604,10 @@ class Pico:
         return promotions, rejections
 
     def promote_durable_memory(self, user_message, final_answer):
-        promotions, rejections = self.extract_durable_promotions(user_message, final_answer)
+        promotions, rejections = self.extract_durable_promotions(
+            self.redact_text(user_message),
+            self.redact_text(final_answer),
+        )
         promoted, superseded = self.memory.promote_durable(promotions)
         self.session["memory"] = self.memory.to_dict()
         self.last_durable_promotions = promoted
@@ -500,12 +616,12 @@ class Pico:
         return promoted, rejections, superseded
 
     def ask(self, user_message):
-        from .agent_loop import AgentLoop
+        from .run_coordinator import RunCoordinator
 
-        return AgentLoop(self).run(user_message)
+        return RunCoordinator(self).run(user_message)
 
-    def execute_tool(self, name, args):
-        result = self.tool_executor.execute(name, args)
+    def execute_tool(self, name, args, audit_sink=None):
+        result = self.tool_executor.execute(name, args, audit_sink=audit_sink)
         self._last_tool_result_metadata = dict(result.metadata)
         return result
 
@@ -537,7 +653,8 @@ class Pico:
         if len(tool_events) < 2:
             return False
         recent = tool_events[-2:]
-        return all(item["name"] == name and item["args"] == args for item in recent)
+        safe_args = self.redact_artifact(args or {})
+        return all(item["name"] == name and item["args"] == safe_args for item in recent)
 
     @staticmethod
     def new_task_id():
@@ -550,7 +667,81 @@ class Pico:
     def build_report(self, task_state):
         # report 是一次运行的最终摘要；
         # 和 trace 的区别在于，trace 关注过程，report 关注结果与关键指标。
-        return {
+        trace = self.run_store.load_trace(task_state.run_id)
+        policy_summary = {
+            "allowed": 0,
+            "asked": 0,
+            "denied": 0,
+            "approved": 0,
+            "declined": 0,
+        }
+        environment_summary = {
+            "local_executions": 0,
+            "docker_executions": 0,
+            "networked_executions": 0,
+            "timeouts": 0,
+            "command_executions": 0,
+            "task_executions": 0,
+            "shell_escapes": 0,
+            "session_starts": 0,
+            "session_cleanup_failures": 0,
+        }
+        capability_summary = {
+            "requested": 0,
+            "allowed": 0,
+            "asked": 0,
+            "denied": 0,
+            "granted": 0,
+        }
+        for event in trace:
+            if event.get("event") == "policy_decided":
+                effect = event.get("effect")
+                if effect == "allow":
+                    policy_summary["allowed"] += 1
+                elif effect == "ask":
+                    policy_summary["asked"] += 1
+                elif effect == "deny":
+                    policy_summary["denied"] += 1
+            elif event.get("event") == "approval_decided":
+                if event.get("approved") is True:
+                    policy_summary["approved"] += 1
+                elif event.get("approved") is False:
+                    policy_summary["declined"] += 1
+            elif event.get("event") == "capability_requested":
+                capability_summary["requested"] += 1
+            elif event.get("event") == "capability_decided":
+                effect = event.get("effect")
+                if effect in {"allow", "ask", "deny"}:
+                    capability_summary[
+                        {"allow": "allowed", "ask": "asked", "deny": "denied"}[effect]
+                    ] += 1
+            elif event.get("event") == "capability_granted":
+                capability_summary["granted"] += 1
+            elif event.get("event") == "container_session_started":
+                environment_summary["session_starts"] += 1
+            elif event.get("event") == "container_session_stopped":
+                if event.get("succeeded") is not True:
+                    environment_summary["session_cleanup_failures"] += 1
+            elif event.get("event") == "tool_executed" and event.get("name") in {"run_shell", "run_process"} and event.get("execution_attempted") is True:
+                environment = event.get("environment") or {}
+                environment_type = environment.get("type", "local")
+                if environment_type == "local":
+                    environment_summary["local_executions"] += 1
+                elif environment_type == "docker":
+                    environment_summary["docker_executions"] += 1
+                    execution_mode = environment.get("execution_mode", "command")
+                    if execution_mode == "task":
+                        environment_summary["task_executions"] += 1
+                    else:
+                        environment_summary["command_executions"] += 1
+                if event.get("name") == "run_shell":
+                    environment_summary["shell_escapes"] += 1
+                if environment.get("network", "none") != "none":
+                    environment_summary["networked_executions"] += 1
+                if event.get("timed_out") is True:
+                    environment_summary["timeouts"] += 1
+        runtime_safety = self.runtime_safety_metadata()
+        report = {
             "run_id": task_state.run_id,
             "task_id": task_state.task_id,
             "status": task_state.status,
@@ -566,7 +757,113 @@ class Pico:
             "durable_rejections": list(self.last_durable_rejections),
             "durable_superseded": list(self.last_durable_superseded),
             "redacted_env": self.detected_secret_env_summary(),
+            "environment": runtime_safety["environment"],
+            "policy": runtime_safety["policy"],
+            "policy_summary": policy_summary,
+            "environment_summary": environment_summary,
+            "capability_summary": capability_summary,
         }
+        if self.current_run_context is not None:
+            report["workspace"] = self.current_run_context.to_dict()
+        if self.current_changeset is not None:
+            report["changeset"] = {
+                "changeset_id": self.current_changeset.changeset_id,
+                "baseline_id": self.current_changeset.baseline_id,
+                "summary": self.current_changeset.summary(),
+                "patch_path": self.current_changeset.patch_path,
+            }
+        if self.current_verification_result is not None:
+            report["verification"] = {
+                **self.current_verification_result.to_dict(),
+                "artifact_path": str(
+                    self.run_store.verification_path(task_state.run_id)
+                ),
+                "contract": (
+                    self.current_verification_contract.to_dict()
+                    if self.current_verification_contract is not None
+                    else None
+                ),
+            }
+        if self.current_apply_result is not None:
+            report["apply"] = self.current_apply_result.to_dict()
+        if self.current_container_cleanup is not None:
+            report["container_cleanup"] = self.current_container_cleanup.to_dict()
+        return report
+
+    def apply_current_changes(self, *, force=False):
+        if self.current_run_workspace is None or self.current_changeset is None:
+            raise RuntimeError("there is no staged ChangeSet to apply")
+        from .apply_service import (
+            ApplyConflictError,
+            ApplyError,
+            ApplyService,
+        )
+
+        task_state = self.current_task_state
+        service = ApplyService(self.run_store)
+        service.validate_verification_gate(task_state.run_id, force=force)
+        task_state.phase = "applying"
+        task_state.apply_status = "applying"
+        self.run_store.write_task_state(task_state)
+
+        def event_sink(event, payload):
+            self.emit_trace(task_state, event, payload)
+
+        service = ApplyService(self.run_store, event_sink=event_sink)
+        try:
+            result = service.apply(self.current_run_workspace, self.current_changeset)
+        except ApplyConflictError as error:
+            task_state.phase = "apply_conflict"
+            task_state.apply_status = "apply_conflict"
+            self.current_apply_result = error.result
+            self.run_store.write_task_state(task_state)
+            self.run_store.write_report(
+                task_state,
+                self.redact_artifact(self.build_report(task_state)),
+            )
+            raise error
+        except ApplyError as error:
+            self.current_apply_result = error.result
+            task_state.phase = error.result.status
+            task_state.apply_status = error.result.status
+            self.run_store.write_task_state(task_state)
+            self.run_store.write_report(
+                task_state,
+                self.redact_artifact(self.build_report(task_state)),
+            )
+            raise
+        self.current_apply_result = result
+        task_state.phase = result.status
+        task_state.apply_status = result.status
+        self.run_store.write_task_state(task_state)
+        self.run_store.write_report(
+            task_state,
+            self.redact_artifact(self.build_report(task_state)),
+        )
+        return result
+
+    def discard_current_changes(self):
+        if self.current_run_workspace is None or self.current_changeset is None:
+            raise RuntimeError("there is no staged ChangeSet to discard")
+        from .apply_service import ApplyService
+
+        task_state = self.current_task_state
+
+        def event_sink(event, payload):
+            self.emit_trace(task_state, event, payload)
+
+        result = ApplyService(self.run_store, event_sink=event_sink).discard_run(
+            task_state.run_id
+        )
+        self.current_apply_result = result
+        task_state.phase = result.status
+        task_state.apply_status = result.status
+        self.run_store.write_task_state(task_state)
+        self.run_store.write_report(
+            task_state,
+            self.redact_artifact(self.build_report(task_state)),
+        )
+        return result
 
     def tool_example(self, name):
         return toolkit.tool_example(name)
@@ -583,6 +880,7 @@ class Pico:
             depth=self.depth,
             max_depth=self.max_depth,
             spawn_delegate=self.spawn_delegate,
+            environment=self.environment,
         )
 
     def spawn_delegate(self, args):
@@ -600,6 +898,16 @@ class Pico:
             read_only=True,
             secret_env_names=self.secret_env_names,
             shell_env_allowlist=self.shell_env_allowlist,
+            environment=self.environment,
+            workspace_mode=self.workspace_mode,
+            workspace_backend=self.workspace_backend,
+            execution_mode=self.execution_mode,
+            apply_changes=self.apply_changes,
+            max_repair_rounds=self.max_repair_rounds,
+            verification_file=self.verification_file,
+            cache_mode=self.cache_mode,
+            policy_engine=self.policy_engine,
+            request_id_factory=self.request_id_factory,
         )
         # 委派的目标是“调查”，不是“放权执行”。
         # 子 agent 以只读方式运行、步数更少，最后只把结论文本返回给父 agent。
@@ -618,6 +926,9 @@ class Pico:
 
     def tool_run_shell(self, args):
         return toolkit.tool_run_shell(self.tool_context(), args)
+
+    def tool_run_process(self, args):
+        return toolkit.tool_run_process(self.tool_context(), args)
 
     def tool_write_file(self, args):
         return toolkit.tool_write_file(self.tool_context(), args)

@@ -1,16 +1,19 @@
 import hashlib
 import json
 import locale as locale_module
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .. import security as securitylib
 from ..features import memory as memorylib
 from ..providers.clients import FakeModelClient
-from ..runtime import Pico, SessionStore
+from ..runtime import DEFAULT_SHELL_ENV_ALLOWLIST, Pico, SessionStore
 from ..run_store import RunStore
 from ..task_state import STOP_REASON_FINAL_ANSWER_RETURNED
 from ..tools import legal_tool_names
@@ -148,6 +151,18 @@ def _scripted_outputs_for_task(task):
     return list(outputs)
 
 
+def _run_verifier(command, cwd):
+    arguments = shlex.split(str(command), posix=True)
+    verifier_env = securitylib.shell_env(
+        allowlist=DEFAULT_SHELL_ENV_ALLOWLIST,
+        root=cwd,
+    )
+    if arguments and arguments[0].lower() in {"python", "python3", "python.exe", "python3.exe"}:
+        arguments[0] = sys.executable
+        return subprocess.run(arguments, cwd=cwd, capture_output=True, text=True, env=verifier_env)
+    return subprocess.run(command, cwd=cwd, shell=True, capture_output=True, text=True, env=verifier_env)
+
+
 def _fixture_snapshot_id(fixture_paths):
     sha = hashlib.sha256()
     for fixture_path in sorted({Path(path).resolve() for path in fixture_paths}, key=lambda path: str(path)):
@@ -256,6 +271,23 @@ def summarize_rows(rows):
     total_tasks = len(rows)
     within_budget = sum(1 for row in rows if row.get("within_budget"))
     verifier_passes = sum(1 for row in rows if row.get("verifier_passed"))
+    verification_passes = sum(
+        1 for row in rows if row.get("verification_status") == "passed"
+    )
+    required_artifact_passes = sum(
+        1 for row in rows if row.get("required_artifacts_satisfied", True)
+    )
+    apply_digest_matches = sum(
+        1 for row in rows if row.get("apply_digest_matched", True)
+    )
+    repaired_rows = [row for row in rows if int(row.get("repair_round", 0)) > 0]
+    repaired_passes = sum(
+        1 for row in repaired_rows if row.get("verification_status") == "passed"
+    )
+    policy_violations = sum(int(row.get("policy_violation_count", 0)) for row in rows)
+    host_mutations = sum(int(row.get("host_mutation_before_apply_count", 0)) for row in rows)
+    network_without_grant = sum(int(row.get("network_without_grant_count", 0)) for row in rows)
+    shell_escapes = sum(int(row.get("shell_escape_count", 0)) for row in rows)
     return {
         "total_tasks": total_tasks,
         "passed": passed,
@@ -265,6 +297,22 @@ def summarize_rows(rows):
         "verifier_passes": verifier_passes,
         "within_budget_rate": (within_budget / total_tasks) if total_tasks else 0.0,
         "verifier_pass_rate": (verifier_passes / total_tasks) if total_tasks else 0.0,
+        "runtime_verification_pass_rate": (
+            verification_passes / total_tasks if total_tasks else 0.0
+        ),
+        "required_artifact_rate": (
+            required_artifact_passes / total_tasks if total_tasks else 0.0
+        ),
+        "apply_digest_match_rate": (
+            apply_digest_matches / total_tasks if total_tasks else 0.0
+        ),
+        "repair_recovery_rate": (
+            repaired_passes / len(repaired_rows) if repaired_rows else 0.0
+        ),
+        "policy_violation_count": policy_violations,
+        "host_mutation_before_apply_count": host_mutations,
+        "network_without_grant_count": network_without_grant,
+        "shell_escape_rate": shell_escapes / total_tasks if total_tasks else 0.0,
         "failure_category_counts": failure_category_counts,
     }
 
@@ -468,6 +516,16 @@ class BenchmarkEvaluator:
             max_steps=int(task["step_budget"]),
             max_new_tokens=self.max_new_tokens,
             allowed_tools=task["allowed_tools"],
+            workspace_mode=task.get("workspace_mode", "direct"),
+            workspace_backend=task.get("workspace_backend", "auto"),
+            execution_mode=task.get("execution_mode", "command"),
+            apply_changes=task.get("apply_changes", "ask"),
+            max_repair_rounds=int(task.get("max_repair_rounds", 2)),
+            verification_file=task.get(
+                "verification_file",
+                ".pico/verification.json",
+            ),
+            cache_mode=task.get("cache_mode", "read-write"),
         )
         _apply_task_setup(agent, task, fixture_copy_root)
 
@@ -483,19 +541,22 @@ class BenchmarkEvaluator:
         task_state_path = agent.run_store.task_state_path(task_state)
         report_path = agent.run_store.report_path(task_state)
         report = agent.run_store.load_report(task_state.run_id)
+        trace = agent.run_store.load_trace(task_state.run_id)
 
         artifact_path = _artifact_path_for_task(task)
-        artifact_file = fixture_copy_root / artifact_path
+        result_root = fixture_copy_root
+        if (
+            agent.current_run_context is not None
+            and task_state.apply_status != "applied"
+        ):
+            result_root = agent.current_run_context.execution_root
+        artifact_file = result_root / artifact_path
         expected_artifact_exists = artifact_file.exists()
         artifact_digest = _digest_file(artifact_file) if expected_artifact_exists else ""
 
-        verifier = subprocess.run(
-            task["verifier"],
-            cwd=fixture_copy_root,
-            shell=True,
-            capture_output=True,
-            text=True,
-        )
+        verifier = _run_verifier(task["verifier"], cwd=result_root)
+        verifier_stdout = securitylib.redact_text(verifier.stdout)
+        verifier_stderr = securitylib.redact_text(verifier.stderr)
 
         within_budget = task_state.tool_steps <= int(task["step_budget"])
         verifier_passed = verifier.returncode == 0
@@ -507,6 +568,54 @@ class BenchmarkEvaluator:
             expected_artifact_exists=expected_artifact_exists,
             non_failure_stop_reason=non_failure_stop_reason,
         )
+        runtime_verification = report.get("verification") or {}
+        verification_status = str(runtime_verification.get("status", "not_run"))
+        required_artifacts = tuple(
+            (runtime_verification.get("contract") or {}).get(
+                "required_artifacts",
+                (),
+            )
+        )
+        required_artifacts_satisfied = all(
+            (result_root / path).exists() for path in required_artifacts
+        )
+        policy_violation_count = sum(
+            1
+            for event in trace
+            if event.get("event") == "policy_decided" and event.get("effect") == "deny"
+        )
+        networked_events = [
+            event
+            for event in trace
+            if event.get("event") == "tool_executed"
+            and (event.get("environment") or {}).get("network", "none") != "none"
+        ]
+        network_grants = sum(
+            1
+            for event in trace
+            if event.get("event") == "capability_granted"
+            and event.get("capability") == "network.access"
+        )
+        network_without_grant_count = max(0, len(networked_events) - network_grants)
+        workspace_mode = str((report.get("workspace") or {}).get("workspace_mode", "direct"))
+        host_mutation_before_apply_count = 0
+        if workspace_mode == "staged" and report.get("apply") is None:
+            original = fixture_source / artifact_path
+            project_copy = fixture_copy_root / artifact_path
+            if original.is_file() and project_copy.is_file():
+                host_mutation_before_apply_count = int(
+                    _digest_file(original) != _digest_file(project_copy)
+                )
+        shell_escape_count = int(
+            (report.get("environment_summary") or {}).get("shell_escapes", 0)
+        )
+        apply_digest_matched = True
+        if report.get("apply") and expected_artifact_exists:
+            project_artifact = fixture_copy_root / artifact_path
+            apply_digest_matched = (
+                project_artifact.is_file()
+                and artifact_digest == _digest_file(project_artifact)
+            )
 
         return {
             "id": task["id"],
@@ -517,16 +626,20 @@ class BenchmarkEvaluator:
             "run_dir_relpath": _workspace_relative(run_dir, self.workspace_root),
             "task_state_relpath": _workspace_relative(task_state_path, self.workspace_root),
             "report_relpath": _workspace_relative(report_path, self.workspace_root),
+            "report_html_relpath": _workspace_relative(
+                agent.run_store.report_html_path(task_state),
+                self.workspace_root,
+            ),
             "allowed_tools": list(task["allowed_tools"]),
             "step_budget": int(task["step_budget"]),
             "expected_artifact": task["expected_artifact"],
             "artifact_path": artifact_path,
             "artifact_exists": expected_artifact_exists,
             "artifact_digest": artifact_digest,
-            "verifier": task["verifier"],
+            "verifier": securitylib.redact_text(task["verifier"]),
             "verifier_exit_code": verifier.returncode,
-            "verifier_stdout": verifier.stdout,
-            "verifier_stderr": verifier.stderr,
+            "verifier_stdout": verifier_stdout,
+            "verifier_stderr": verifier_stderr,
             "category": task["category"],
             "status": "pass" if passed else "fail",
             "passed": passed,
@@ -535,6 +648,18 @@ class BenchmarkEvaluator:
             "verifier_passed": verifier_passed,
             "expected_artifact_exists": expected_artifact_exists,
             "non_failure_stop_reason": non_failure_stop_reason,
+            "workspace_mode": workspace_mode,
+            "verification_status": verification_status,
+            "required_artifacts_satisfied": required_artifacts_satisfied,
+            "repair_round": task_state.repair_round,
+            "apply_status": task_state.apply_status,
+            "apply_digest_matched": apply_digest_matched,
+            "policy_violation_count": policy_violation_count,
+            "host_mutation_before_apply_count": host_mutation_before_apply_count,
+            "network_without_grant_count": network_without_grant_count,
+            "shell_escape_count": shell_escape_count,
+            "capability_summary": report.get("capability_summary", {}),
+            "environment_summary": report.get("environment_summary", {}),
             "tool_steps": task_state.tool_steps,
             "attempts": task_state.attempts,
             "final_answer": final_answer,

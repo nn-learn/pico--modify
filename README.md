@@ -24,6 +24,9 @@
   - Anthropic 兼容 Messages API
   - DeepSeek Anthropic 兼容 API
 
+完整的入口、运行时、安全沙箱、暂存事务、验证修复和评测说明见
+[Pico Code Agent 架构与实现说明](docs/architecture/pico-code-agent-guide.zh-CN.md)。
+
 ## 使用截图
 
 CLI 帮助信息：
@@ -252,6 +255,135 @@ uv run pico --provider ollama --model qwen3.5:4b
 - `report.json`
 
 这些内容默认只保存在本地，不需要跟仓库一起提交。
+
+## 本地与 Docker 沙箱
+
+Pico 默认在本地执行 shell 命令；现有用法不变：
+
+```bash
+uv run pico
+```
+
+Docker 模式需要先显式构建仓库提供的固定版本镜像。Pico 不会在启动时自动构建或下载镜像：
+
+```bash
+docker build -f Dockerfile.sandbox -t pico-sandbox:local .
+```
+
+然后显式选择 Docker 环境：
+
+```bash
+uv run pico --environment docker
+```
+
+推荐 writable 任务使用暂存工作区，让 Agent 先在副本中修改和验证，最后再应用到真实项目：
+
+```bash
+uv run pico --environment docker --workspace-mode staged --execution-mode task --apply-changes ask
+```
+
+运行生命周期是：
+
+```text
+stage -> agent pass -> ChangeSet -> verify -> optional repair -> review -> apply/discard
+```
+
+真实项目在 `apply` 前不会被 Agent 的文件修改覆盖。验证失败时最多执行 `--max-repair-rounds` 轮受控修复；失败或未运行验证的 ChangeSet 默认不能应用，手工覆盖必须显式使用 `pico apply <run_id> --force`，且仍不能跳过路径安全、并发冲突和 mandatory deny。
+
+镜像基于固定 tag 和不可变 digest 的官方 `uv` Python 3.12 slim 镜像，包含 Bash、Git、ripgrep、CA 证书和非 root `pico` 用户。更多镜像构建建议见 [uv 官方 Docker 指南](https://docs.astral.sh/uv/guides/integration/docker/)。启动 Docker 模式时会检查 Docker CLI、daemon、`pico-sandbox:local` 镜像、工作区、资源参数和策略文件；任何检查或执行失败都会返回 Docker 错误，**不会静默回退到本地执行**。
+
+### 镜像与容器生命周期
+
+`--execution-mode command` 仍是一条命令一个容器，适合低频、可疑或联网命令。`--execution-mode task` 会为整个 run 创建一个始终离线的容器，结构化 `run_process` 通过 `docker exec` 复用该容器；单次获批的网络命令仍使用独立 command 容器，不会把 task 会话永久联网。
+
+容器默认启用只读 rootfs、`1000:1000` 非 root 用户、`cap-drop ALL`、`no-new-privileges`、PID/CPU/内存限制和受限 tmpfs。宿主项目的 `.venv` 不会直接暴露给 Linux 容器；run-scoped `.venv` volume 在结束时清理。uv、pip、npm 和 Maven 使用独立 Pico cache volume，可通过 `--cache-mode off|read|read-write` 控制。
+
+### 网络与资源限制
+
+Docker shell 默认使用 `--network none`。工具调用只有显式请求 `network=true` 才会触发强制审批；批准只对当前容器生效，并把该容器切换到 bridge 网络。项目策略不能把这项强制审批改成直接允许，后续调用也不会继承已批准的网络权限。
+
+默认限制如下，可通过对应 CLI 参数或 `PICO_SANDBOX_*` 环境变量调整：
+
+| 设置 | 默认值 |
+| --- | --- |
+| 镜像 | `pico-sandbox:local` |
+| CPU | `2` |
+| 内存 | `2048` MiB |
+| PID 上限 | `128` |
+| 单条命令最长时间 | `120` 秒 |
+| 网络 | `none` |
+| 工作区挂载 | 读写 |
+| Linux capabilities | 全部移除 |
+| 权限提升 | 禁止 |
+
+Docker socket、模型 API key 和配置为 secret 的环境变量不会传入容器。
+
+### 验证契约
+
+项目可以在 `.pico/verification.json` 中声明确定性验证命令：
+
+```json
+{
+  "version": 1,
+  "commands": [
+    {
+      "id": "pytest",
+      "argv": ["python", "-m", "pytest", "-q"],
+      "timeout": 300,
+      "network": false
+    }
+  ],
+  "forbidden_paths": ["generated/**"],
+  "required_artifacts": ["coverage.xml"],
+  "max_repair_rounds": 2
+}
+```
+
+Verifier 由 runtime 独立执行，模型口头声称“测试通过”不会改变验证状态。没有配置时，Pico 会根据 Python、Node 和 Maven 项目文件做保守的确定性探测。
+
+### 运行工件与命令
+
+```bash
+pico doctor --environment docker
+pico doctor --cleanup-stale
+pico report <run_id> --format html
+pico apply <run_id>
+pico discard <run_id>
+pico cache list
+pico cache prune
+```
+
+每个 run 目录包含 `trace.jsonl`、`report.json`、`report.html`，staged run 还包含 `run_context.json`、`changeset.json`、`patch.diff`、`verification.json` 和 Apply journal/backup。HTML 报告完全离线，展示时间线、diff、验证、能力授权、Docker 与 Apply 面板。
+
+### 项目策略示例
+
+默认策略文件是工作区内的 `.pico/policy.json`，也可以通过 `--policy-file` 指定。下面的规则要求所有 Docker 环境中的 `run_shell` 调用再次询问：
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "project.ask-docker-shell",
+      "effect": "ask",
+      "risk_level": "high",
+      "reason": "Confirm Docker shell execution for this project",
+      "match": {
+        "tool": "run_shell",
+        "environment": "docker"
+      }
+    }
+  ]
+}
+```
+
+内置不可覆盖的拒绝规则、只读限制和网络强制审批仍优先于项目允许规则。
+
+### 证据与安全边界
+
+`trace.jsonl` 会按顺序记录 capability request/decision/grant、policy、approval、tool、verification、repair、container session、apply 和 cleanup 事件。Docker 执行证据包含镜像、执行模式、网络、资源限制、容器/session id、超时和清理结果。`report.json` 汇总策略、能力、shell escape、command/task、验证、repair 与 Apply 指标。
+
+Docker 模式是分层防护，不是绝对安全边界。`staged local` 提供修改事务安全但不隔离宿主进程；`staged docker` 同时提供修改隔离和容器进程隔离。Docker Desktop 不是强化远程沙箱，拥有 Docker daemon 权限的用户本身具有很高宿主权限，仍应结合策略、能力授权、验证、审批、ChangeSet 和回滚使用。
 
 ## 开发
 

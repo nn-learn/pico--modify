@@ -22,6 +22,21 @@ STOP_REASON_APPROVAL_DENIED = "approval_denied"
 STOP_REASON_DELEGATE_FAILED = "delegate_failed"
 STOP_REASON_PERSISTENCE_ERROR = "persistence_error"
 STOP_REASON_RESUME_LOAD_ERROR = "resume_load_error"
+STOP_REASON_TOOL_CANCELLED = "tool_cancelled"
+STOP_REASON_TOOL_FAILED = "tool_failed"
+
+PHASE_PREPARING = "preparing"
+PHASE_RUNNING = "running"
+PHASE_CHANGES_READY = "changes_ready"
+PHASE_VERIFYING = "verifying"
+PHASE_REPAIRING = "repairing"
+PHASE_READY_FOR_REVIEW = "ready_for_review"
+PHASE_REVIEW_BLOCKED = "review_blocked"
+PHASE_APPLYING = "applying"
+PHASE_APPLIED = "applied"
+PHASE_DISCARDED = "discarded"
+PHASE_APPLY_FAILED = "apply_failed"
+PHASE_ROLLED_BACK = "rolled_back"
 
 
 @dataclass
@@ -37,6 +52,13 @@ class TaskState:
     final_answer: str = ""
     checkpoint_id: str = ""
     resume_status: str = ""
+    phase: str = PHASE_RUNNING
+    workspace_status: str = "direct"
+    verification_status: str = "not_run"
+    apply_status: str = "not_requested"
+    repair_round: int = 0
+    max_repair_rounds: int = 2
+    changeset_id: str = ""
 
     @classmethod
     def create(cls, task_id, user_request, run_id=""):
@@ -58,6 +80,13 @@ class TaskState:
             final_answer=str(data.get("final_answer", "")),
             checkpoint_id=str(data.get("checkpoint_id", "")),
             resume_status=str(data.get("resume_status", "")),
+            phase=str(data.get("phase", PHASE_RUNNING)),
+            workspace_status=str(data.get("workspace_status", "direct")),
+            verification_status=str(data.get("verification_status", "not_run")),
+            apply_status=str(data.get("apply_status", "not_requested")),
+            repair_round=int(data.get("repair_round", 0)),
+            max_repair_rounds=int(data.get("max_repair_rounds", 2)),
+            changeset_id=str(data.get("changeset_id", "")),
         )
 
     def record_attempt(self):
@@ -107,4 +136,11 @@ class TaskState:
             "final_answer": self.final_answer,
             "checkpoint_id": self.checkpoint_id,
             "resume_status": self.resume_status,
+            "phase": self.phase,
+            "workspace_status": self.workspace_status,
+            "verification_status": self.verification_status,
+            "apply_status": self.apply_status,
+            "repair_round": self.repair_round,
+            "max_repair_rounds": self.max_repair_rounds,
+            "changeset_id": self.changeset_id,
         }

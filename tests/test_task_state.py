@@ -73,3 +73,23 @@ def test_task_state_snapshot_keeps_checkpoint_reference_without_body():
     assert snapshot["resume_status"] == "full-valid"
     assert "current_goal" not in snapshot
     assert "next_step" not in snapshot
+
+
+def test_task_state_adds_transaction_lifecycle_fields_without_breaking_old_snapshots():
+    old_snapshot = {
+        "run_id": "run_old",
+        "task_id": "task_old",
+        "user_request": "legacy",
+        "status": "running",
+    }
+
+    state = TaskState.from_dict(old_snapshot)
+
+    assert state.phase == "running"
+    assert state.workspace_status == "direct"
+    assert state.verification_status == "not_run"
+    assert state.apply_status == "not_requested"
+    assert state.repair_round == 0
+    assert state.max_repair_rounds == 2
+    assert state.changeset_id == ""
+    assert TaskState.from_dict(state.to_dict()) == state

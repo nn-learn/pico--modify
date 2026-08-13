@@ -8,6 +8,9 @@ __pycache__/
 .venv/
 venv/
 uv.lock
+.tools/
+.uv-cache/
+.uv-python/
 
 # Packaging
 *.egg-info/
@@ -47,6 +50,8 @@ docs/*
 !docs/review-pack/README.md
 !docs/architecture/
 !docs/architecture/agent-harness-v1-overview.md
+!docs/architecture/pico-code-agent-guide.zh-CN.md
+!docs/architecture/runtime-contracts-v2.md
 
 # OS files
 .DS_Store

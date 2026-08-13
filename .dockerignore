@@ -1,0 +1,16 @@
+.git
+.pico
+.superpowers
+.venv
+.env
+.env.*
+.uv-cache
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+build
+dist
+*.egg-info
+*.pem
+*.key

@@ -1,5 +1,5 @@
 import os
-import shlex
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -147,24 +147,21 @@ def test_run_shell_uses_allowlisted_environment_only(tmp_path):
     secret = "shh-allowlist-secret"
     agent = build_agent(tmp_path, [], approval_policy="auto")
     script = 'import os; print(os.getenv("PICO_ALLOWLIST_SECRET", "missing"))'
-    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    command = subprocess.list2cmdline([sys.executable, "-c", script])
 
     with patch.dict(os.environ, {"PICO_ALLOWLIST_SECRET": secret}, clear=False):
         result = agent.run_tool("run_shell", {"command": command, "timeout": 20})
 
     assert secret not in result
     assert "missing" in result
+    if os.name == "nt":
+        assert agent.shell_env()["SYSTEMROOT"] == os.environ["SYSTEMROOT"]
 
 
 def test_bound_tool_methods_delegate_into_tools_module(tmp_path):
     agent = build_agent(tmp_path, [], approval_policy="auto")
 
-    with patch("pico.tools.subprocess.run") as fake_run:
-        fake_run.return_value = type(
-            "Result",
-            (),
-            {"returncode": 0, "stdout": "toolkit-shell\n", "stderr": ""},
-        )()
+    with patch("pico.tools.tool_run_shell", return_value="toolkit-shell") as fake_run:
         shell_result = agent.tool_run_shell({"command": "echo bypass", "timeout": 20})
 
     assert "toolkit-shell" in shell_result

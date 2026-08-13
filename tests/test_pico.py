@@ -2,10 +2,12 @@ import os
 import json
 import subprocess
 import sys
+import inspect
 from pathlib import Path
 from unittest.mock import patch
 
 import pico as pico_pkg
+import pytest
 from pico import (
     AnthropicCompatibleModelClient,
     FakeModelClient,
@@ -705,6 +707,449 @@ def test_build_arg_parser_leaves_provider_unset_for_runtime_resolution(tmp_path)
     assert args.provider is None
 
 
+def test_cli_keeps_local_environment_default(monkeypatch):
+    for name in (
+        "PICO_ENVIRONMENT",
+        "PICO_POLICY_FILE",
+        "PICO_SANDBOX_IMAGE",
+        "PICO_SANDBOX_CPUS",
+        "PICO_SANDBOX_MEMORY_MB",
+        "PICO_SANDBOX_PIDS_LIMIT",
+        "PICO_SANDBOX_TIMEOUT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    args = pico_pkg.build_arg_parser().parse_args([])
+    config = pico_pkg.effective_sandbox_settings(args)
+
+    assert args.environment is None
+    assert args.policy_file is None
+    assert args.sandbox_image is None
+    assert args.sandbox_cpus is None
+    assert args.sandbox_memory_mb is None
+    assert args.sandbox_pids_limit is None
+    assert args.sandbox_timeout is None
+    assert config == {
+        "environment": "local",
+        "policy_file": ".pico/policy.json",
+        "image": "pico-sandbox:local",
+        "cpus": 2.0,
+        "memory_mb": 2048,
+        "pids_limit": 128,
+        "timeout_seconds": 120,
+    }
+
+
+def test_cli_runtime_settings_are_compatible_and_environment_overridable(monkeypatch):
+    monkeypatch.setenv("PICO_WORKSPACE_MODE", "staged")
+    monkeypatch.setenv("PICO_EXECUTION_MODE", "task")
+    monkeypatch.setenv("PICO_MAX_REPAIR_ROUNDS", "1")
+
+    args = pico_pkg.build_arg_parser().parse_args(["--apply-changes", "never"])
+    settings = pico_pkg.effective_runtime_settings(args)
+
+    assert settings == {
+        "workspace_mode": "staged",
+        "workspace_backend": "auto",
+        "execution_mode": "task",
+        "apply_changes": "never",
+        "max_repair_rounds": 1,
+        "verification_file": ".pico/verification.json",
+        "cache_mode": "read-write",
+    }
+
+
+def test_cli_help_reports_effective_defaults_without_internal_none():
+    help_text = pico_pkg.build_arg_parser().format_help()
+
+    environment_help = help_text.rsplit(
+        "--environment ENVIRONMENT", 1
+    )[1].split("--policy-file", 1)[0]
+    policy_help = help_text.rsplit("--policy-file POLICY_FILE", 1)[1].split(
+        "--sandbox-image", 1
+    )[0]
+    environment_help = " ".join(environment_help.split())
+    policy_help = " ".join(policy_help.split())
+
+    assert "PICO_ENVIRONMENT or local" in environment_help
+    assert "PICO_POLICY_FILE or .pico/policy.json" in policy_help
+    assert "(default: None)" not in environment_help
+    assert "(default: None)" not in policy_help
+
+
+def test_cli_explicit_values_beat_environment_variables(monkeypatch):
+    monkeypatch.setenv("PICO_ENVIRONMENT", "docker")
+    monkeypatch.setenv("PICO_POLICY_FILE", "env-policy.json")
+    monkeypatch.setenv("PICO_SANDBOX_IMAGE", "env-image:latest")
+    monkeypatch.setenv("PICO_SANDBOX_CPUS", "3.5")
+    monkeypatch.setenv("PICO_SANDBOX_MEMORY_MB", "4096")
+    monkeypatch.setenv("PICO_SANDBOX_PIDS_LIMIT", "256")
+    monkeypatch.setenv("PICO_SANDBOX_TIMEOUT", "240")
+    args = pico_pkg.build_arg_parser().parse_args(
+        [
+            "--environment",
+            "local",
+            "--policy-file",
+            "cli-policy.json",
+            "--sandbox-image",
+            "cli-image:latest",
+            "--sandbox-cpus",
+            "1.5",
+            "--sandbox-memory-mb",
+            "1024",
+            "--sandbox-pids-limit",
+            "64",
+            "--sandbox-timeout",
+            "60",
+        ]
+    )
+
+    assert pico_pkg.effective_sandbox_settings(args) == {
+        "environment": "local",
+        "policy_file": "cli-policy.json",
+        "image": "cli-image:latest",
+        "cpus": 1.5,
+        "memory_mb": 1024,
+        "pids_limit": 64,
+        "timeout_seconds": 60,
+    }
+
+
+def test_cli_reads_typed_sandbox_environment_variables(monkeypatch):
+    monkeypatch.setenv("PICO_ENVIRONMENT", "docker")
+    monkeypatch.setenv("PICO_POLICY_FILE", "config/policy.json")
+    monkeypatch.setenv("PICO_SANDBOX_IMAGE", "sandbox:v2")
+    monkeypatch.setenv("PICO_SANDBOX_CPUS", "0.75")
+    monkeypatch.setenv("PICO_SANDBOX_MEMORY_MB", "768")
+    monkeypatch.setenv("PICO_SANDBOX_PIDS_LIMIT", "48")
+    monkeypatch.setenv("PICO_SANDBOX_TIMEOUT", "45")
+
+    config = pico_pkg.effective_sandbox_settings(
+        pico_pkg.build_arg_parser().parse_args([])
+    )
+
+    assert config == {
+        "environment": "docker",
+        "policy_file": "config/policy.json",
+        "image": "sandbox:v2",
+        "cpus": 0.75,
+        "memory_mb": 768,
+        "pids_limit": 48,
+        "timeout_seconds": 45,
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("PICO_ENVIRONMENT", "remote", "PICO_ENVIRONMENT"),
+        ("PICO_SANDBOX_CPUS", "many", "PICO_SANDBOX_CPUS"),
+        ("PICO_SANDBOX_CPUS", "nan", "PICO_SANDBOX_CPUS"),
+        ("PICO_SANDBOX_CPUS", "inf", "PICO_SANDBOX_CPUS"),
+        ("PICO_SANDBOX_MEMORY_MB", "2.5", "PICO_SANDBOX_MEMORY_MB"),
+        ("PICO_SANDBOX_PIDS_LIMIT", "true", "PICO_SANDBOX_PIDS_LIMIT"),
+        ("PICO_SANDBOX_TIMEOUT", "", "PICO_SANDBOX_TIMEOUT"),
+    ],
+)
+def test_cli_rejects_invalid_sandbox_environment_variables(
+    monkeypatch, name, value, message
+):
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match=message):
+        pico_pkg.effective_sandbox_settings(
+            pico_pkg.build_arg_parser().parse_args([])
+        )
+
+
+def test_pico_constructor_appends_environment_configuration_parameters():
+    signature = inspect.signature(Pico)
+    parameters = list(signature.parameters)
+
+    assert parameters[-4:] == [
+        "request_id_factory",
+        "environment_type",
+        "sandbox_config",
+        "policy_engine",
+    ]
+    assert signature.parameters["request_id_factory"].default is None
+    assert signature.parameters["environment_type"].default == "local"
+    assert signature.parameters["sandbox_config"].default is None
+    assert signature.parameters["policy_engine"].default is None
+
+
+def test_build_agent_injects_docker_environment_before_model_call(tmp_path):
+    (tmp_path / "README.md").write_text("demo\n", encoding="utf-8")
+    args = pico_pkg.build_arg_parser().parse_args(
+        [
+            "--cwd",
+            str(tmp_path),
+            "--environment",
+            "docker",
+            "--sandbox-image",
+            "sandbox:test",
+            "--sandbox-cpus",
+            "1.25",
+            "--sandbox-memory-mb",
+            "1024",
+            "--sandbox-pids-limit",
+            "64",
+            "--sandbox-timeout",
+            "90",
+        ]
+    )
+    model = FakeModelClient([])
+
+    with patch("pico.cli._build_model_client", return_value=model):
+        with patch(
+            "pico.docker_environment.DockerEnvironment.preflight"
+        ) as preflight:
+            agent = pico_pkg.build_agent(args)
+
+    assert agent.environment.describe() == {
+        "type": "docker",
+        "root": str(tmp_path.resolve()),
+        "image": "sandbox:test",
+        "network_default": "none",
+        "cpus": 1.25,
+        "memory_mb": 1024,
+        "pids_limit": 64,
+        "timeout_seconds": 90,
+        "execution_mode": "command",
+        "cache_mode": "read-write",
+        "cache_volumes": [
+            "pico-cache-d628ae4415b52e9af7f0-uv",
+            "pico-cache-d628ae4415b52e9af7f0-pip",
+            "pico-cache-d628ae4415b52e9af7f0-npm",
+            "pico-cache-d628ae4415b52e9af7f0-maven",
+        ],
+    }
+    assert model.prompts == []
+    preflight.assert_called_once_with()
+
+
+def test_build_agent_local_mode_does_not_preflight_docker(tmp_path):
+    (tmp_path / "README.md").write_text("demo\n", encoding="utf-8")
+    args = pico_pkg.build_arg_parser().parse_args(
+        ["--cwd", str(tmp_path), "--environment", "local"]
+    )
+
+    with patch(
+        "pico.cli._build_model_client", return_value=FakeModelClient([])
+    ), patch("pico.docker_environment.DockerEnvironment.preflight") as preflight:
+        agent = pico_pkg.build_agent(args)
+
+    assert agent.environment.describe()["type"] == "local"
+    preflight.assert_not_called()
+
+
+def test_build_agent_surfaces_missing_docker_image(tmp_path):
+    (tmp_path / "README.md").write_text("demo\n", encoding="utf-8")
+    args = pico_pkg.build_arg_parser().parse_args(
+        ["--cwd", str(tmp_path), "--environment", "docker"]
+    )
+    error = pico_pkg.DockerEnvironmentError(
+        "docker_image_missing", "sandbox image missing"
+    )
+
+    with patch(
+        "pico.cli._build_model_client", return_value=FakeModelClient([])
+    ), patch(
+        "pico.docker_environment.DockerEnvironment.preflight",
+        side_effect=error,
+    ):
+        with pytest.raises(
+            pico_pkg.DockerEnvironmentError, match="sandbox image missing"
+        ) as caught:
+            pico_pkg.build_agent(args)
+
+    assert caught.value.code == "docker_image_missing"
+
+
+def test_invalid_sandbox_limits_fail_before_agent_ask(tmp_path):
+    (tmp_path / "README.md").write_text("demo\n", encoding="utf-8")
+    args = pico_pkg.build_arg_parser().parse_args(
+        [
+            "--cwd",
+            str(tmp_path),
+            "--environment",
+            "docker",
+            "--sandbox-cpus",
+            "nan",
+        ]
+    )
+    model = FakeModelClient(["<final>model must not run</final>"])
+
+    with patch("pico.cli._build_model_client", return_value=model):
+        with pytest.raises(ValueError, match="--sandbox-cpus"):
+            pico_pkg.build_agent(args)
+
+    assert model.prompts == []
+
+
+def test_build_agent_resume_uses_effective_environment_and_policy_once(tmp_path):
+    original = build_agent(tmp_path, ["<final>saved</final>"])
+    policy_path = tmp_path / "config" / "policy.json"
+    policy_path.parent.mkdir()
+    policy_path.write_text('{"version": 1, "rules": []}', encoding="utf-8")
+    args = pico_pkg.build_arg_parser().parse_args(
+        [
+            "--cwd",
+            str(tmp_path),
+            "--resume",
+            original.session["id"],
+            "--environment",
+            "docker",
+            "--policy-file",
+            "config/policy.json",
+        ]
+    )
+
+    with patch(
+        "pico.cli._build_model_client", return_value=FakeModelClient([])
+    ), patch(
+        "pico.docker_environment.DockerEnvironment.preflight"
+    ) as preflight, patch(
+        "pico.cli.PolicyEngine.from_project",
+        wraps=pico_pkg.PolicyEngine.from_project,
+    ) as load_policy:
+        resumed = pico_pkg.build_agent(args)
+
+    assert resumed.environment.describe()["type"] == "docker"
+    assert resumed.policy_engine.project_policy_path == str(policy_path)
+    assert resumed.runtime_safety_metadata()["environment"]["type"] == "docker"
+    load_policy.assert_called_once_with(
+        policy_path,
+        active_policy_path="config/policy.json",
+    )
+    preflight.assert_called_once_with()
+
+
+def test_cli_external_policy_keeps_absolute_identity_without_workspace_write_matcher(tmp_path):
+    external_policy = tmp_path.parent / f"{tmp_path.name}-external-policy.json"
+    external_policy.write_text('{"version": 1, "rules": []}', encoding="utf-8")
+    args = pico_pkg.build_arg_parser().parse_args(
+        [
+            "--cwd",
+            str(tmp_path),
+            "--approval",
+            "never",
+            "--policy-file",
+            str(external_policy),
+        ]
+    )
+
+    with patch(
+        "pico.cli._build_model_client",
+        return_value=FakeModelClient([]),
+    ), patch(
+        "pico.cli.PolicyEngine.from_project",
+        wraps=pico_pkg.PolicyEngine.from_project,
+    ) as load_policy:
+        agent = pico_pkg.build_agent(args)
+
+    result = agent.execute_tool(
+        "write_file",
+        {
+            "path": ".pico/policy.json",
+            "content": '{"version": 1, "rules": []}\n',
+        },
+    )
+
+    assert agent.policy_engine.project_policy_path == str(external_policy)
+    assert result.metadata["policy"]["rule_id"] != "builtin.active-policy.write"
+    load_policy.assert_called_once_with(external_policy, active_policy_path=None)
+
+
+def test_default_pico_active_policy_write_stays_mandatory_ask_with_absolute_identity(tmp_path):
+    policy_path = tmp_path / ".pico" / "policy.json"
+    policy_path.parent.mkdir()
+    policy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rules": [
+                    {
+                        "id": "project.allow-policy-write",
+                        "effect": "allow",
+                        "priority": 999,
+                        "match": {
+                            "tool": "write_file",
+                            "operation": "write",
+                            "path_glob": ".pico/policy.json",
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    agent = build_agent(tmp_path, [], approval_policy="auto")
+
+    result = agent.execute_tool(
+        "write_file",
+        {
+            "path": ".pico/policy.json",
+            "content": '{"version": 1, "rules": []}\n',
+        },
+    )
+
+    assert agent.policy_engine.project_policy_path == str(policy_path)
+    assert result.metadata["policy"]["effect"] == "ask"
+    assert result.metadata["policy"]["rule_id"] == "builtin.active-policy.write"
+    assert result.metadata["approval"] == {"approved": True, "source": "auto"}
+
+
+def test_auto_approval_and_project_allow_do_not_bypass_builtin_hard_deny(tmp_path):
+    policy_path = tmp_path / ".pico" / "policy.json"
+    policy_path.parent.mkdir()
+    policy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rules": [
+                    {
+                        "id": "project.allow-shell",
+                        "effect": "allow",
+                        "priority": 999,
+                        "match": {"tool": "run_shell", "command_regex": ".*"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    agent = build_agent(tmp_path, [], approval_policy="auto")
+
+    result = agent.execute_tool(
+        "run_shell",
+        {"command": "docker run --privileged alpine", "timeout": 20},
+    )
+
+    assert result.metadata["tool_status"] == "rejected"
+    assert result.metadata["execution_attempted"] is False
+    assert result.metadata["policy"]["effect"] == "deny"
+    assert result.metadata["approval"] is None
+
+
+def test_explicit_custom_environment_wins_unchanged(tmp_path):
+    class CustomEnvironment:
+        def describe(self):
+            return {"type": "custom"}
+
+    custom_environment = CustomEnvironment()
+    agent = build_agent(
+        tmp_path,
+        [],
+        environment=custom_environment,
+        environment_type="docker",
+        sandbox_config=pico_pkg.SandboxConfig(),
+    )
+
+    assert agent.environment is custom_environment
+    assert agent.runtime_safety_metadata()["environment"] == {"type": "custom"}
+
+
 def test_build_arg_parser_accepts_anthropic_provider(tmp_path):
     args = pico_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path), "--provider", "anthropic"])
 
@@ -988,11 +1433,19 @@ def test_successful_run_persists_run_artifacts_and_stop_reason(tmp_path):
 
 def test_trace_and_report_redact_secret_env_values(tmp_path):
     secret = "sk-test-secret-123"
-    with patch.dict(os.environ, {"OPENAI_API_KEY": secret}, clear=True):
+    shell_environment = {"OPENAI_API_KEY": secret}
+    if os.name == "nt":
+        shell_environment["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    command = subprocess.list2cmdline([sys.executable, "-c", f"print({secret!r}, end='')"])
+    tool_output = "<tool>" + json.dumps(
+        {"name": "run_shell", "args": {"command": command, "timeout": 20}}
+    ) + "</tool>"
+
+    with patch.dict(os.environ, shell_environment, clear=True):
         agent = build_agent(
             tmp_path,
             [
-                '<tool>{"name":"run_shell","args":{"command":"printf \'%s\' \'sk-test-secret-123\'","timeout":20}}</tool>',
+                tool_output,
                 "<final>Masked.</final>",
             ],
         )
@@ -1006,10 +1459,12 @@ def test_trace_and_report_redact_secret_env_values(tmp_path):
     run_dir = run_dirs[0]
     trace_text = (run_dir / "trace.jsonl").read_text(encoding="utf-8")
     report_text = (run_dir / "report.json").read_text(encoding="utf-8")
+    session_text = agent.session_path.read_text(encoding="utf-8")
     trace_events = [json.loads(line) for line in trace_text.splitlines()]
 
     assert secret not in trace_text
     assert secret not in report_text
+    assert secret not in session_text
 
     prompt_events = [event for event in trace_events if event["event"] == "prompt_built"]
     assert prompt_events
@@ -1020,6 +1475,26 @@ def test_trace_and_report_redact_secret_env_values(tmp_path):
     assert tool_events
     assert "<redacted>" in tool_events[0]["args"]["command"]
     assert "<redacted>" in tool_events[0]["result"]
+
+
+def test_all_persisted_runtime_artifacts_redact_user_and_file_secrets(tmp_path):
+    secret = "persisted-secret-value"
+    (tmp_path / "secret.txt").write_text(secret + "\n", encoding="utf-8")
+    with patch.dict(os.environ, {"PICO_PERSISTED_SECRET": secret}, clear=False):
+        agent = build_agent(
+            tmp_path,
+            [
+                '<tool>{"name":"read_file","args":{"path":"secret.txt","start":1,"end":1}}</tool>',
+                "<final>Read complete.</final>",
+            ],
+        )
+
+        assert agent.ask(f"Read secret {secret}") == "Read complete."
+
+    persisted_files = [path for path in (tmp_path / ".pico").rglob("*") if path.is_file()]
+    assert persisted_files
+    for path in persisted_files:
+        assert secret not in path.read_text(encoding="utf-8", errors="replace"), path
 
 
 def test_prompt_budget_metadata_records_budget_decisions(tmp_path):
@@ -1736,3 +2211,17 @@ def test_module_execution_help_works():
 
     assert result.returncode == 0
     assert "usage:" in result.stdout.lower()
+
+
+def test_cli_module_execution_help_works():
+    result = subprocess.run(
+        [sys.executable, "-m", "pico.cli", "--help"],
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    assert "usage:" in result.stdout.lower()
+    assert "--environment" in result.stdout
+    assert "network=true" in result.stdout
+    assert "RuntimeWarning" not in result.stderr

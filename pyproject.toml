@@ -7,7 +7,9 @@ name = "pico"
 version = "0.1.0"
 description = "Small local coding agent for DeepSeek, OpenAI-compatible, Anthropic-compatible, and Ollama models"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+  "tzdata>=2024.1; platform_system == 'Windows'",
+]
 
 [project.scripts]
 pico = "pico.cli:main"
@@ -23,3 +25,6 @@ include = ["pico*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "docker_integration: requires Docker daemon and pico-sandbox:local image",
+]

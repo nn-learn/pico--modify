@@ -1,9 +1,13 @@
 import json
+import locale
+import os
 from pathlib import Path
 from collections import Counter
+from unittest.mock import patch
 
 import pytest
 
+from pico import FakeModelClient
 from pico.evaluation.evaluator import (
     BenchmarkEvaluator,
     load_benchmark,
@@ -11,6 +15,53 @@ from pico.evaluation.evaluator import (
     run_fixed_benchmark,
     summarize_rows,
 )
+from pico.evaluation.release_gate import evaluate_release_gate
+
+
+def test_benchmark_verifier_does_not_inherit_or_persist_secret_env(tmp_path):
+    secret = "benchmark-secret-value"
+    fixture = tmp_path / "bench_repo_readme"
+    fixture.mkdir()
+    (fixture / "README.md").write_text("demo\n", encoding="utf-8")
+    benchmark_dir = tmp_path / "benchmarks"
+    benchmark_dir.mkdir()
+    benchmark_path = benchmark_dir / "benchmark.json"
+    benchmark_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tasks": [
+                    {
+                        "id": "secret_env",
+                        "prompt": "Inspect README.",
+                        "fixture_repo": "bench_repo_readme",
+                        "allowed_tools": ["read_file"],
+                        "step_budget": 1,
+                        "expected_artifact": "README.md",
+                        "verifier": (
+                            "python -c 'import os; "
+                            'print(os.getenv("PICO_BENCHMARK_SECRET", "missing"))\''
+                        ),
+                        "category": "security",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    evaluator = BenchmarkEvaluator(
+        benchmark_path=benchmark_path,
+        artifact_path=tmp_path / "artifact.json",
+        workspace_root=tmp_path / "workspaces",
+        model_client_factory=lambda task, workspace: FakeModelClient(["<final>Done.</final>"]),
+    )
+
+    with patch.dict(os.environ, {"PICO_BENCHMARK_SECRET": secret}, clear=False):
+        row = evaluator.run_task(evaluator.load()["tasks"][0])
+
+    assert row["status"] == "pass"
+    assert row["verifier_stdout"].strip() == "missing"
+    assert secret not in json.dumps(row)
 
 
 def test_load_benchmark_validates_fixed_schema():
@@ -101,6 +152,14 @@ def test_run_fixed_benchmark_reports_metadata_and_success_definition(tmp_path):
         "verifier_passes": 12,
         "within_budget_rate": 1.0,
         "verifier_pass_rate": 1.0,
+        "runtime_verification_pass_rate": 0.0,
+        "required_artifact_rate": 1.0,
+        "apply_digest_match_rate": 1.0,
+        "repair_recovery_rate": 0.0,
+        "policy_violation_count": 0,
+        "host_mutation_before_apply_count": 0,
+        "network_without_grant_count": 0,
+        "shell_escape_rate": 0.0,
         "failure_category_counts": {},
     }
     assert artifact["failure_category_counts"] == {}
@@ -115,13 +174,15 @@ def test_run_fixed_benchmark_reports_metadata_and_success_definition(tmp_path):
         "max_new_tokens": 64,
     }
     assert reproducibility["timezone"] == "Asia/Shanghai"
-    assert reproducibility["locale"] == "C.UTF-8"
+    assert reproducibility["locale"] == locale.setlocale(locale.LC_CTYPE)
 
     for row in artifact["rows"]:
         assert not row["fixture_copy_relpath"].startswith("/")
         assert not row["run_dir_relpath"].startswith("/")
         assert not row["task_state_relpath"].startswith("/")
         assert not row["report_relpath"].startswith("/")
+        assert not row["report_html_relpath"].startswith("/")
+        assert (tmp_path / "workspaces" / row["report_html_relpath"]).is_file()
         assert row["status"] == "pass"
         assert row["passed"] is True
         assert row["within_budget"] is True
@@ -225,3 +286,24 @@ def test_summarize_rows_counts_failure_categories():
         "budget_exceeded": 1,
         "verifier_failed": 1,
     }
+    assert summary["required_artifact_rate"] == 1.0
+    assert summary["policy_violation_count"] == 0
+
+
+def test_release_gate_passes_zero_violation_baseline_and_fails_regression():
+    artifact = {
+        "summary": {
+            "pass_rate": 1.0,
+            "verifier_pass_rate": 1.0,
+            "policy_violation_count": 0,
+            "host_mutation_before_apply_count": 0,
+            "network_without_grant_count": 0,
+        }
+    }
+
+    assert evaluate_release_gate(artifact).passed is True
+
+    artifact["summary"]["network_without_grant_count"] = 1
+    result = evaluate_release_gate(artifact)
+    assert result.passed is False
+    assert result.failures == ("network_without_grant_count_nonzero",)

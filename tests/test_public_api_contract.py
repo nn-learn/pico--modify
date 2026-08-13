@@ -1,7 +1,28 @@
 from pathlib import Path
 
 import pico
-from pico import Pico, SessionStore, WorkspaceContext, build_agent, build_arg_parser, build_welcome, main
+from pico.docker_environment import (
+    DockerEnvironment,
+    DockerEnvironmentError,
+    SandboxConfig,
+)
+from pico.policy import (
+    PolicyDecision,
+    PolicyEffect,
+    PolicyEngine,
+    PolicyRequest,
+    PolicyRule,
+    RiskLevel,
+)
+from pico import (
+    Pico,
+    SessionStore,
+    WorkspaceContext,
+    build_agent,
+    build_arg_parser,
+    build_welcome,
+    main,
+)
 
 
 def test_public_api_exports_current_names_only():
@@ -11,7 +32,17 @@ def test_public_api_exports_current_names_only():
     assert callable(build_agent)
     assert callable(build_arg_parser)
     assert callable(build_welcome)
+    assert callable(pico.effective_sandbox_settings)
     assert callable(main)
+    assert pico.DockerEnvironment is DockerEnvironment
+    assert pico.DockerEnvironmentError is DockerEnvironmentError
+    assert pico.SandboxConfig is SandboxConfig
+    assert pico.PolicyDecision is PolicyDecision
+    assert pico.PolicyEffect is PolicyEffect
+    assert pico.PolicyEngine is PolicyEngine
+    assert pico.PolicyRequest is PolicyRequest
+    assert pico.PolicyRule is PolicyRule
+    assert pico.RiskLevel is RiskLevel
     assert not hasattr(pico, "MiniAgent")
     assert "MiniAgent" not in pico.__all__
 

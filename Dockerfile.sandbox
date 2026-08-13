@@ -1,0 +1,18 @@
+FROM ghcr.io/astral-sh/uv:0.12.0-python3.12-trixie-slim@sha256:837853d0f4703dbada56fd0807ea1db01eccca02db0af3b1f0cee5e902077107
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --user-group --uid 1000 --shell /bin/bash pico \
+    && mkdir -p /workspace/.venv /home/pico/.cache/uv \
+    && chown -R pico:pico /workspace /home/pico
+
+ENV HOME=/home/pico
+ENV UV_CACHE_DIR=/home/pico/.cache/uv
+ENV UV_NO_SYSTEM_CONFIG=1
+
+WORKDIR /workspace
+USER pico
+
+CMD ["bash"]
